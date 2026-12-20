@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+release/
+.pytest_cache/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Runtime web history
+download_history.json
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local credentials and sessions (不要提交到仓库!)
+config.yaml
+config.yaml.*.tmp
+*.session
+*.session-journal
+*.session-wal
+*.session-shm
+
+# Output
+output/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,479 @@
+# tg-msg-downloader
+
+下载 Telegram 上**指定某条消息**的工具：支持消息链接、单条消息的文本与元数据、媒体文件下载、媒体组（相册）、评论导出，以及视频多画质选择。
+
+提供两种使用方式：
+
+- **WebUI 版（推荐）**：现代前端界面 + 本地 Python 后端，浏览器里完成登录、搜索聊天、分页浏览消息、提交下载和实时查看进度。
+- **命令行版（CLI）**：保留 `tgmsg` 命令，适合脚本和终端用户。
+
+基于 [Telethon](https://docs.telethon.dev/)，聚焦单条消息下载场景，比整群导出工具更轻量。
+
+## 功能
+
+- **WebUI**：仪表盘/下载页、聊天列表（分页、关键词搜索、类型过滤、归档开关）、聊天消息浏览（游标分页、按消息下载）、下载记录、设置页
+- **实时进度**：后台任务通过 SSE 推送下载进度、速度、剩余时间与执行日志，支持取消任务
+- **下载方式**：
+  - 公开频道/群组链接：`https://t.me/<username>/<消息ID>`
+  - 私有频道/超级群链接：`https://t.me/c/<频道ID>/<消息ID>`
+  - 论坛主题链接：`https://t.me/c/<频道ID>/<主题ID>/<消息ID>`（自动取最后一段作为消息 ID）
+  - `tg://resolve?...`、`tg://privatepost?...`
+  - 用户名/ID + 消息 ID：`@channel 123`、`-1001234567890 123`
+  - 简写：`channel:123`、`-1001234567890:123`
+- **CLI**：`tgmsg <target>`、`tgmsg list`、`tgmsg chats`、`tgmsg web`
+- 下载消息正文、发送者、时间、统计信息、转发/回复信息、媒体信息
+- 下载图片、视频、音频、语音、贴纸、GIF、文档、联系人 vCard 等媒体
+- 视频画质选择：`1080p/720p/480p/worst/best/original`（利用 Telegram 的 `alt_documents` 多画质版本，优先 H.264；非原始版本文件名追加画质后缀，如 `视频_720p.mp4`）
+- 高性能下载：`cryptg` C 扩展 AES 解密 + 多连接并行下载（默认 8 条连接，可调 0-20）
+- `--album` 下载相册、`--comments` 导出频道评论、`--no-media` 仅保存文本与元数据
+- 以 JSON + 可读 TXT 双格式保存
+- 首次交互式登录后复用 session 文件
+
+## 一键安装（发布版本）
+
+无需安装 Python、创建虚拟环境或手动安装依赖，发布包已内置运行时、Telethon、cryptg 和前端页面。
+
+前往 [GitHub Releases](https://github.com/atqiyu/tg-msg-downloader/releases) 下载对应系统的文件：
+
+### Windows x64
+
+| 文件 | 说明 |
+|------|------|
+| `tg-msg-downloader-setup-<版本>-windows-x64.exe` | 一键安装程序：双击安装，自动创建开始菜单与桌面快捷方式，安装完成后可立即启动 |
+| `tgmsg-web-<版本>-windows-x64-portable.zip` | 便携版：解压后双击 `tgmsg-web.exe` 即可 |
+
+- 启动后会打开一个控制台窗口并自动打开默认浏览器（默认 `http://127.0.0.1:8765`）；关闭控制台窗口或按 `Ctrl+C` 即停止服务。
+- 配置、登录 session、下载文件和记录保存在 `%APPDATA%\tg-msg-downloader`。
+- 安装版在 Windows「应用和功能」中可正常卸载。
+
+### Linux x64
+
+| 文件 | 说明 |
+|------|------|
+| `tgmsg-web_<版本>_amd64.deb` | Debian/Ubuntu 等一键安装包：双击安装，或执行 `sudo apt install ./tgmsg-web_<版本>_amd64.deb` |
+| `tgmsg-web-<版本>-linux-x64.tar.gz` | 通用便携包：解压后运行 `./install.sh` 一键安装到用户目录（无需 root），或直接执行 `./tgmsg-web` |
+
+- `.deb` 安装后提供 `tgmsg-web` 命令和应用菜单项 **TG Message Downloader**。
+- 便携包 `install.sh` 会安装到 `~/.local/share/tgmsg-web`，创建 `~/.local/bin/tgmsg-web` 和应用菜单项，并保留原目录；数据保存在 `${XDG_DATA_HOME:-~/.local/share}/tg-msg-downloader`。
+- 启动后按 `Ctrl+C` 或关闭终端窗口即可停止服务。
+
+> 发布包由 GitHub Actions 在 Windows 与 Ubuntu 22.04 上自动构建并做冒烟测试，详见 `.github/workflows/release.yml`。
+
+## 从源码运行
+
+要求 Python 3.10+（开发与发布使用 Python 3.12/3.14 测试），前端构建需要 Node.js 20+。
+
+```bash
+git clone https://github.com/atqiyu/tg-msg-downloader.git
+cd tg-msg-downloader
+
+python -m venv .venv
+# Windows (Git Bash)
+source .venv/Scripts/activate
+# Windows (PowerShell)
+# .venv\Scripts\Activate.ps1
+# Linux/macOS
+# source .venv/bin/activate
+
+pip install -r requirements.txt
+pip install -e .            # 可选：提供 tgmsg / tgmsg-web 命令
+```
+
+### 启动 WebUI（源码）
+
+```bash
+# 方式一：使用内置子命令（默认读取当前目录 config.yaml）
+python -m tgmsg web
+
+# 安装为可编辑包后
+tgmsg-web
+tgmsg web
+```
+
+首次运行会在当前目录生成/读取 `config.yaml`、`tgmsg.session` 与 `output/`。
+
+Web 服务参数：
+
+```bash
+python -m tgmsg web --help
+
+# 指定端口 / 数据目录 / 配置文件
+python -m tgmsg web --port 8765 --data-dir D:/tgmsg-data
+python -m tgmsg web -c D:/tgmsg-data/config.yaml --data-dir D:/tgmsg-data
+
+# 不自动打开浏览器（服务器/远程终端）
+python -m tgmsg web --no-browser
+
+# 端口被占用时默认自动顺延到下一个可用端口；--strict-port 则直接报错
+python -m tgmsg web --strict-port
+```
+
+开发前端（热更新）：
+
+```bash
+# 终端 1：启动后端 API
+python -m tgmsg web --no-browser
+
+# 终端 2：启动 Vite 开发服务器（/api 代理到 127.0.0.1:8765）
+cd frontend
+npm install
+npm run dev
+```
+
+构建前端静态文件（由 Web 后端直接托管）：
+
+```bash
+cd frontend
+npm ci
+npm run build
+# 产物在 frontend/dist，后端自动发现
+```
+
+## 配置
+
+复制配置模板：
+
+```bash
+cp config.yaml.example config.yaml
+```
+
+编辑 `config.yaml`（WebUI 的「设置」页也会读写同一个文件）：
+
+```yaml
+api_id: 你的API_ID
+api_hash: "你的API_HASH"
+session: "tgmsg"
+output_dir: "output"
+comments_limit: 100
+# 可选：代理（Telethon 不会自动使用系统代理；直连超时时填写）
+proxy: "socks5://127.0.0.1:7897"
+# 可选：每个文件的并行下载连接数（0 = Telethon 原生单连接；默认 8）
+connections: 8
+```
+
+API 凭证在 <https://my.telegram.org/apps> 申请。首次使用 WebUI 时也可以直接在引导页面填写，不必手动编辑文件。
+
+`proxy` 支持 `socks5://`、`socks5h://`、`socks4://`、`http://`、`https://`，可带用户名密码（如 `socks5://user:pass@127.0.0.1:7897`）；留空表示直连。常见代理客户端（Clash Verge、v2rayN 等）的本地端口填到对应 URL 即可。
+
+也可以使用环境变量（优先级高于配置文件）：
+
+```bash
+export TG_API_ID=你的API_ID
+export TG_API_HASH=你的API_HASH
+export TG_SESSION=tgmsg
+export TG_OUTPUT_DIR=output
+export TG_PROXY=socks5://127.0.0.1:7897
+export TG_CONNECTIONS=8
+```
+
+> ⚠️ `config.yaml`、`*.session` 及其临时/附属文件已写入 `.gitignore`，请勿提交到 Git 仓库。
+> WebUI 不会完整回显 API Hash 和带认证的代理密码；环境变量不会被自动写入 `config.yaml`。
+
+## WebUI 使用说明
+
+### 首次登录
+
+1. 打开 WebUI，首次使用会进入引导页。
+2. 填写 `API ID`、`API Hash`（以及可选代理），点击「保存并继续」。
+3. 输入带国际区号的手机号（如 `+8613800138000`），点击「发送验证码」。
+4. 在 Telegram 客户端中查看验证码并填写；如果账号开启了两步验证，再输入两步验证密码。
+5. 登录成功后进入工作台；session 保存在本地，后续打开无需重新登录。
+
+### 页面与操作
+
+| 页面 | 功能 |
+|------|------|
+| **下载消息** | 输入消息链接或「聊天 + 消息 ID」，选择视频画质、相册、评论、仅元数据等选项后提交；下方实时显示任务进度、速度、剩余时间和结果预览（图片/视频/音频、文件下载、JSON/TXT 元数据） |
+| **聊天浏览** | 分页列出当前账号全部聊天/频道/群组/私聊；支持关键词搜索（匹配名称、`@用户名`、ID，空格分隔多词需同时命中）、类型过滤、是否包含归档；点击聊天进入消息列表 |
+| **消息列表** | 按时间倒序游标分页浏览，显示媒体类型、发送者、文本摘要、浏览/转发/评论提示；点击某条消息右侧「下载」可选择该条消息的画质、相册、评论等选项 |
+| **下载记录** | 查看全部/进行中/已完成/失败/已取消任务，重新预览或下载文件；记录保留最近 80 条 |
+| **设置** | 修改 API 凭证、代理、并行连接数、默认评论上限、输出目录、session 名称；查看当前账号并退出登录 |
+
+- 最多同时下载 2 个任务，其余任务排队；下载过程中可在任务卡片上取消。
+- 点击任务的「查看详情」可查看完整元数据（`message.json`）、媒体信息、可用视频版本列表和执行日志。
+- 设置页修改连接相关配置时会重建 Telegram 连接；存在进行中的任务时需先完成或取消任务。
+
+### 数据目录与安全
+
+- 默认仅监听 `127.0.0.1`，不会暴露到局域网。
+- 后端校验 `Host`、`Origin`、`Sec-Fetch-Site`、`Referer`，拒绝跨站请求和 DNS rebinding；前端页面带 CSP，文件内联预览仅允许安全的图片/视频/音频 MIME（SVG、HTML 等强制作为附件下载并加沙箱 CSP）。
+- 文件下载接口只允许访问任务输出目录内的文件，拒绝路径穿越。
+- API 不返回完整 API Hash 和带认证的代理 URL（仅返回掩码），用户资料不返回手机号。
+- 打包版数据目录：
+  - Windows：`%APPDATA%\tg-msg-downloader`
+  - Linux：`${XDG_DATA_HOME:-~/.local/share}/tg-msg-downloader`
+- 可用环境变量 `TGMSG_DATA_DIR` 覆盖数据目录；`TGMSG_NO_BROWSER=1` 禁止自动打开浏览器。
+
+> 不要把 `--host` 改为 `0.0.0.0` 后在不可信网络中暴露本服务；本工具没有远程访问认证机制。
+
+## 命令行（CLI）用法
+
+```bash
+# 通过消息链接下载
+python -m tgmsg https://t.me/channel_name/123
+python -m tgmsg https://t.me/c/1234567890/123
+
+# 用户名/ID + 消息 ID
+python -m tgmsg channel_name 123
+python -m tgmsg "@channel_name" 123
+python -m tgmsg -1001234567890 123
+python -m tgmsg channel_name:123
+
+# 下载视频的指定画质（默认 original 下载原始文件）
+python -m tgmsg https://t.me/channel_name/123 --quality 720p
+python -m tgmsg https://t.me/channel_name/123 --quality 480p
+python -m tgmsg https://t.me/channel_name/123 --quality worst
+python -m tgmsg https://t.me/channel_name/123 --resolution 1080p   # --quality 的别名
+
+# 下载整个相册 / 同时导出评论（默认最多 100 条，0 表示不限制）
+python -m tgmsg https://t.me/channel_name/123 --album
+python -m tgmsg https://t.me/channel_name/123 --comments
+python -m tgmsg https://t.me/channel_name/123 --comments --comments-limit 500
+
+# 只保存文本和元数据，不下载媒体
+python -m tgmsg https://t.me/channel_name/123 --no-media
+
+# 指定输出目录 / 配置文件 / 代理 / 并行连接数
+python -m tgmsg https://t.me/channel_name/123 -o D:/downloads -c my_config.yaml
+python -m tgmsg https://t.me/channel_name/123 --proxy socks5://127.0.0.1:7897
+python -m tgmsg https://t.me/channel_name/123 --connections 16
+
+# 安静模式 / 调试日志
+python -m tgmsg https://t.me/channel_name/123 -q
+python -m tgmsg https://t.me/channel_name/123 -v
+```
+
+如果通过 `pip install -e .` 安装，也可以直接使用 `tgmsg` 命令替代 `python -m tgmsg`。
+
+> **Windows PowerShell 注意**：在 PowerShell 中，参数开头的 `@` 是 splatting（变量展开）语法，
+> 直接写 `@channel_name 123` 会被吞掉用户名。请加引号写成 `"@channel_name" 123`，
+> 或者直接省略 `@` 写成 `channel_name 123` / `channel_name:123`。
+
+### 先浏览消息，再按 ID 选择下载
+
+```bash
+# 列出最新 20 条消息（终端中会自动进入交互模式）
+python -m tgmsg list @channel_name
+python -m tgmsg list -1001234567890
+
+# 每页 30 条，从第 2 页开始
+python -m tgmsg list @channel_name -n 30 -p 2
+
+# 非交互用法（只打印一页后退出，适合脚本/管道）
+python -m tgmsg list @channel_name -n 30 -p 1 --no-interactive
+```
+
+交互命令：输入消息 ID 下载；`n` 下一页（更早）；`p` 上一页（更新）；`q` 退出。
+
+### 列出当前账号的所有聊天/频道/群组
+
+```bash
+python -m tgmsg chats
+python -m tgmsg chats -n 30 -p 2
+python -m tgmsg chats -k 推特
+python -m tgmsg chats -k "技术 群"
+python -m tgmsg chats -k 推特 -t channel
+python -m tgmsg chats --no-archived
+python -m tgmsg chats -n 30 -p 1 --no-interactive
+```
+
+交互命令：当前页序号 / 聊天 ID / `@用户名` / 完整标题打开消息列表；`k 关键词` 搜索（`k` 清除）；`n`/`p` 翻页；`q` 退出。
+
+### 视频画质选择
+
+Telegram 的部分视频消息在主文件（`media.document`）之外，还带有 `alt_documents` 多画质版本（常见为 480p/720p/1080p 的 AV1 和 H.264 MP4，以及 m3u8 播放列表/预览图，后两者不会作为下载选项）。程序会列出这些 MP4 版本，并支持：
+
+| 参数 | 含义 |
+|------|------|
+| 不指定 / `--quality original` | 下载原始主文件（默认，最高质量） |
+| `--quality best` | 等价于优先原始主文件 |
+| `--quality worst` | 选择分辨率最低的备用版本（同一分辨率优先 H.264） |
+| `--quality 1080p` / `720p` / `480p` / `720` 等 | 选择指定分辨率（按视频短边判定；同一分辨率优先 H.264，兼容性最好；找不到时报错并列出可用分辨率） |
+
+- 选中的备用版本文件名会追加分辨率后缀，例如 `12月19日.mp4` → `12月19日_720p.mp4`，不会覆盖原始文件。
+- `message.json` 的 `media` 会反映实际下载的版本（`file_name`、`width`、`height`、`size`、`resolution`、`codec`），并附带 `available_versions` 列出全部可选版本。
+- WebUI 的下载页、消息弹窗中同样支持画质选择等选项。
+
+## 输出结构
+
+```
+output/
+└── {chat_slug}/              # 频道用户名为 chat_slug，否则为 {类型}_{ID}
+    └── {message_id}/         # 目标消息 ID
+        ├── message.json      # 目标消息的完整元数据
+        ├── message.txt       # 目标消息的可读文本
+        ├── album.json        # 仅 --album 且属于媒体组时生成：同组全部消息
+        ├── album.txt         # 仅 --album 时生成的可读相册文本
+        ├── comments.json     # 仅 --comments 时生成
+        ├── comments.txt      # 仅 --comments 时生成
+        └── media/
+            ├── {message_id}/
+            │   └── xxx.mp4   # 该消息的媒体文件
+            └── {other_id}/   # 相册内其他消息的媒体
+                └── yyy.jpg
+```
+
+### message.json 主要字段
+
+| 字段 | 说明 |
+|------|------|
+| `id` | 消息 ID |
+| `chat_id` / `chat_marked_id` | 聊天内部 ID / 带标记 ID（频道为 `-100...`） |
+| `chat_title` / `chat_username` / `chat_type` | 聊天标题、用户名、类型（channel/supergroup/group/private） |
+| `link` | 消息链接（公开频道为 `t.me/username/id`，私有频道为 `t.me/c/id/id`） |
+| `date` / `edit_date` | 发送时间 / 编辑时间（本地时区 ISO 格式） |
+| `sender` | `{id, name, username}` |
+| `text` / `text_markdown` | 纯文本 / 保留格式的 Markdown 文本 |
+| `is_reply` / `reply_to_msg_id` | 是否回复及被回复消息 ID |
+| `forward` | 转发来源信息（名称、来源聊天/用户 ID、来源消息 ID、时间） |
+| `media` | 媒体类型、文件名、大小、尺寸、时长、MIME、分辨率、编码、可用版本、网页预览等 |
+| `grouped_id` | 媒体组 ID（相册） |
+| `views` / `forwards` / `replies_count` | 浏览、转发、评论数 |
+| `comments_enabled` / `discussion_channel_id` | 是否有评论区 / 讨论组频道 ID |
+| `downloaded_files` | 已下载媒体相对路径列表 |
+
+## 项目结构
+
+```
+tg-msg-downloader/
+├── tgmsg/
+│   ├── __init__.py
+│   ├── __main__.py       # python -m tgmsg 入口
+│   ├── cli.py            # 命令行参数解析与执行（含 web 子命令入口）
+│   ├── browser.py        # CLI 消息分页浏览（tgmsg list）
+│   ├── chats.py          # 聊天列表分页/过滤（tgmsg chats）
+│   ├── config.py         # 配置加载（config.yaml / 环境变量）
+│   ├── links.py          # t.me 链接解析
+│   ├── telegram.py       # Telethon 客户端与实体/消息/评论抓取
+│   ├── downloader.py     # 下载流程、进度回调与文件落盘
+│   ├── fast_download.py  # cryptg + 多连接并行下载
+│   ├── metadata.py       # 消息元数据整理、画质选择与 TXT 格式化
+│   ├── utils.py          # 文件名清理、大小格式化
+│   └── web/
+│       ├── app.py        # FastAPI 应用、API 路由、本地访问防护、SSE、文件服务
+│       ├── gateway.py    # 配置/登录/聊天/消息/下载的 Telethon 网关
+│       ├── tasks.py      # 后台下载任务、进度、取消、历史与订阅
+│       ├── serializers.py
+│       ├── settings.py   # 数据目录与 Web 设置
+│       └── server.py     # uvicorn 启动、端口选择、自动打开浏览器
+├── frontend/             # React 19 + TypeScript + Vite WebUI
+│   ├── src/
+│   │   ├── App.tsx / Workspace.tsx / AppContext.tsx
+│   │   ├── api.ts / types.ts / format.ts / styles.css
+│   │   ├── components/   # 登录引导、侧边栏、任务卡片、详情弹窗、下载选项弹窗
+│   │   └── pages/        # 下载、聊天列表、消息浏览、下载记录、设置
+│   ├── package.json
+│   └── vite.config.ts
+├── packaging/
+│   ├── build.py          # PyInstaller 构建脚本（Windows/Linux 通用）
+│   ├── entrypoint.py
+│   ├── make_icon.py
+│   ├── assets/           # PNG / ICO 图标
+│   ├── windows/          # Inno Setup 安装脚本、便携包脚本、README
+│   └── linux/            # tar.gz / .deb 打包脚本、install.sh、README
+├── .github/workflows/
+│   ├── ci.yml            # Windows + Linux 测试与前端构建
+│   └── release.yml       # 打 tag 自动构建并发布 GitHub Release
+├── tests/                # 单元测试（CLI、元数据、下载流程、Web API、任务、网关）
+├── config.yaml.example
+├── requirements.txt / requirements-dev.txt
+├── pyproject.toml
+└── README.md
+```
+
+## 开发与测试
+
+```bash
+pip install -r requirements-dev.txt   # 含 httpx、pyinstaller 等开发依赖
+
+# Python 单元/接口测试（覆盖 CLI、链接解析、配置、元数据、下载流程、Web API、任务状态机、网关）
+python -m unittest discover -s tests -v
+
+# 前端类型检查与生产构建
+cd frontend
+npm ci
+npm run build
+```
+
+### 本地打包
+
+```bash
+# 1. 构建前端
+cd frontend && npm ci && npm run build && cd ..
+
+# 2. 用 PyInstaller 生成独立可执行目录 dist/pyinstaller/tgmsg-web/
+python packaging/build.py
+
+# 3a. Windows：生成便携 zip；安装 Inno Setup 后同时生成安装程序
+python packaging/windows/package.py
+
+# 3b. Linux：生成 tar.gz（含 install.sh）和 .deb
+bash packaging/linux/package.sh
+```
+
+### 发布新版本
+
+1. 修改 `tgmsg/__init__.py`、`pyproject.toml`、`frontend/package.json` 中的版本号并提交。
+2. 推送标签：`git tag v0.5.0 && git push origin v0.5.0`。
+3. GitHub Actions 会运行测试、在 Windows 与 Ubuntu 22.04 上构建并对冻结构建做冒烟测试，然后自动创建 GitHub Release，上传：
+   - `tg-msg-downloader-setup-<版本>-windows-x64.exe`（Windows 一键安装程序）
+   - `tgmsg-web-<版本>-windows-x64-portable.zip`（Windows 便携版）
+   - `tgmsg-web_<版本>_amd64.deb`（Linux 一键安装包）
+   - `tgmsg-web-<版本>-linux-x64.tar.gz`（Linux 便携包，内含 `install.sh`）
+
+## 常见问题
+
+### 1. 首次运行需要登录
+
+CLI 会提示输入手机号和验证码；WebUI 提供浏览器内引导登录。登录状态保存在 `tgmsg.session`，删除该文件可重新登录。退出登录会尝试注销 Telegram 远端会话并清理本地 session 文件；若此时网络异常导致远端注销失败，WebUI 会提示你到 Telegram「设备」中手动移除。
+
+### 2. 私有频道链接 `t.me/c/...` 提示无法获取聊天
+
+Telethon 解析数字 ID 依赖会话中的实体缓存。程序会自动刷新一次对话列表后重试；仍失败时请确认：
+
+- 当前账号**已加入**该频道/超级群
+- 链接中的频道 ID 和消息 ID 正确
+- 当前账号有权查看该消息（未被限制/封禁）
+
+### 3. 评论为什么是空的？
+
+评论接口只对广播频道及其关联讨论组有效；普通群、私聊或未开启评论的帖子不会返回评论。程序会给出警告并保存空的评论文件。
+
+### 4. 为什么某些媒体没有下载文件？
+
+投票（poll）、位置（location）、游戏（game）等媒体没有可下载文件，只在 `message.json` / `message.txt` 中记录元数据。网页预览如果包含图片或文档会尝试下载，纯链接预览则只保存网页信息。
+
+### 5. 连接 Telegram 超时（`Attempt N at connecting failed: TimeoutError`）
+
+Telethon 是直接连接 Telegram 数据中心的 IP（如 `149.154.167.51:443`），**不会读取浏览器/Windows 系统代理**。如果在需要代理的网络环境下使用，请二选一：
+
+- 在 `config.yaml` 中设置 `proxy: "socks5://127.0.0.1:7897"`（端口改成你的代理客户端实际监听的混合/HTTP/SOCKS5 端口，例如 Clash Verge 常见是 7897，v2rayN 常见是 10808 或 10809）
+- 在 WebUI 登录页的「网络设置」或登录后的「设置」页填写代理；CLI 可使用 `--proxy socks5://127.0.0.1:7897`
+
+确认代理端口可以在 PowerShell 里运行 `netstat -ano | findstr 7897` 查看是否有 `LISTENING`。
+
+### 6. 下载速度很慢
+
+有两个瓶颈，本项目都已处理：
+
+1. **纯 Python AES 解密太慢**：Telethon 没装 `cryptg` 时用纯 Python 实现 AES-IGE 解密，实测只有约 124 KB/s，会直接卡死下载速度。`requirements.txt` 与发布包均已包含 `cryptg`。
+2. **Telethon 原生单连接顺序请求**：默认 128KB 分块、单连接，高延迟/代理环境下还会被 RTT 拖慢。本项目已默认启用并行下载（512KB 分块 + 多条 MTProto 连接，`connections: 8`，可用 `--connections 16` 或 `0` 关闭）。
+
+如果两项都已生效仍然慢，再检查代理节点本身到 Telegram 的线路质量，或在 Clash 中切换节点。
+
+### 7. 评论里的媒体会下载吗？
+
+当前版本只保存评论文本和元数据（以及媒体类型），不下载评论中的媒体文件。
+
+### 8. 消息已经被删除/撤回还能下载吗？
+
+不能。Telegram 已删除的消息无法再通过 API 获取。
+
+### 9. Web 版和 CLI 的配置会冲突吗？
+
+两者共用 `config.yaml`、session 与输出目录（源码模式下均在项目当前目录；打包版在用户数据目录）。建议不要同时用 CLI 和 Web 进程操作同一个 session 文件；需要并行使用时可以复制一份数据目录或修改 `session` 名称。
+
+## 说明
+
+- 本项目仅用于下载你有权访问的 Telegram 内容，请遵守 Telegram 服务条款与相关法律法规。
+- 相比整体聊天导出工具，本项目聚焦"指定单条消息"；如需批量导出整个群组/频道，可使用配套的 `telegram-dumper` 项目。

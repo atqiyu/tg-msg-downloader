@@ -1,0 +1,17 @@
+# tg-msg-downloader 配置文件（CLI 与 WebUI 共用）
+# 复制本文件为 config.yaml 并填写自己的 API 凭证；WebUI 首次启动也可在页面中填写
+# 申请地址: https://my.telegram.org/apps
+api_id: 123456
+api_hash: "your_api_hash_here"
+session: "tgmsg"
+output_dir: "output"
+comments_limit: 100
+
+# 代理设置（Telethon 不会自动读取系统代理；直连 Telegram 超时的时候填写）
+# 支持 socks5:// socks5h:// socks4:// http:// https://
+# 可带用户名密码: socks5://user:pass@127.0.0.1:7897
+# 留空表示直连
+proxy: ""
+
+# 每个文件的并行下载连接数（0 = Telethon 原生单连接；2-20 启用并行）
+connections: 8

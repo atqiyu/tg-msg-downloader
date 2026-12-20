@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tg-msg-downloader"
+version = "0.5.0"
+description = "Download a specific Telegram message (text, metadata, media, album, comments) with Telethon — CLI and local WebUI"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "telethon>=1.24.0",
+    "python-socks[asyncio]>=2.0",
+    "cryptg>=0.5",
+    "PyYAML>=6.0",
+    "tqdm>=4.66",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+tgmsg = "tgmsg.cli:main"
+tgmsg-web = "tgmsg.web.server:main"
+
+[tool.setuptools.packages.find]
+include = ["tgmsg*"]

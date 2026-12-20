@@ -1,0 +1,823 @@
+"""Web 后端与 Telegram 之间的网关：配置、登录、聊天/消息查询与下载。"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import logging
+import re
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
+
+import yaml
+from telethon import errors, types
+
+from ..chats import filter_chats, normalize_chat_type, paginate_chats, fetch_chats
+from ..config import (
+    Config,
+    ConfigError,
+    apply_env,
+    load_config,
+    parse_proxy,
+    validate_config,
+)
+from ..downloader import download_target
+from ..fast_download import set_connection_count
+from ..links import ChatRef, LinkParseError, MessageTarget, parse_chat_ref
+from ..metadata import QualityNotFoundError
+from ..telegram import create_client, resolve_chat
+from .serializers import (
+    serialize_chat_entry,
+    serialize_chat_info,
+    serialize_message_summary,
+    serialize_user,
+)
+from .settings import WebSettings
+
+log = logging.getLogger("tgmsg.web.gateway")
+
+_PHONE_RE = re.compile(r"^\+\d{6,15}$")
+_PLACEHOLDER_HASH = "your_api_hash_here"
+
+
+class GatewayError(RuntimeError):
+    """调用 Telegram 或本地配置失败。"""
+
+
+class NotConfiguredError(GatewayError):
+    """尚未填写 API 凭证。"""
+
+
+class NotAuthorizedError(GatewayError):
+    """尚未登录 Telegram 账号。"""
+
+
+_NETWORK_ERRNOS = {
+    errno.ENETUNREACH,
+    errno.EHOSTUNREACH,
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.ETIMEDOUT,
+    errno.ENETDOWN,
+    errno.ENETRESET,
+    errno.ECONNABORTED,
+    errno.EPIPE,
+}
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """仅把真正的网络/连接错误归类为连接失败，避免误伤本地文件错误。"""
+    if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError)):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in _NETWORK_ERRNOS:
+        return True
+    text = str(exc)
+    return (
+        "Connection to Telegram failed" in text
+        or "connecting failed" in text
+        or "Cannot send requests while disconnected" in text
+    )
+
+
+def friendly_connection_error(exc: BaseException) -> str:
+    if is_connection_error(exc):
+        detail = str(exc).strip() or exc.__class__.__name__
+        return (
+            f"连接 Telegram 失败：{detail}。请检查网络连接，并在「设置」中配置可用的代理"
+            "（例如 socks5://127.0.0.1:7897）。Telethon 不会自动使用系统代理。"
+        )
+    return str(exc) or exc.__class__.__name__
+
+
+def mask_proxy_url(proxy: str) -> str:
+    """把代理 URL 里的认证信息替换为 ***，用于返回给前端展示。"""
+    raw = (proxy or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if parsed.username is None and parsed.password is None:
+            return raw
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://***@{host}{port}"
+    except ValueError:
+        return "***"
+
+
+def _auth_error_message(exc: BaseException) -> str:
+    if isinstance(exc, errors.FloodWaitError):
+        seconds = getattr(exc, "seconds", None)
+        return (
+            f"请求过于频繁，请在 {seconds} 秒后重试"
+            if seconds
+            else "请求过于频繁，请稍后重试"
+        )
+    if isinstance(exc, errors.PhoneNumberInvalidError):
+        return "手机号格式无效，请使用国际格式，例如 +8613800138000"
+    if isinstance(exc, errors.PhoneNumberBannedError):
+        return "该手机号已被 Telegram 封禁"
+    if isinstance(exc, errors.PhoneCodeInvalidError):
+        return "验证码不正确，请检查后重试"
+    if isinstance(exc, errors.PhoneCodeExpiredError):
+        return "验证码已过期，请重新发送"
+    if isinstance(exc, errors.PhoneCodeEmptyError):
+        return "请输入验证码"
+    if isinstance(exc, errors.PasswordHashInvalidError):
+        return "两步验证密码不正确"
+    if isinstance(exc, errors.SessionPasswordNeededError):
+        return "该账号开启了两步验证，请输入密码"
+    if is_connection_error(exc):
+        return friendly_connection_error(exc)
+    return str(exc) or exc.__class__.__name__
+
+
+class TelegramGateway:
+    """封装 Web 版所需的 Telegram 会话与业务操作。"""
+
+    def __init__(
+        self,
+        settings: WebSettings,
+        *,
+        client_factory: Callable[[Config], Any] = create_client,
+        download_fn: Callable[..., Any] = download_target,
+        connect_timeout: float = 25.0,
+    ):
+        self.settings = settings
+        self._client_factory = client_factory
+        self._download_fn = download_fn
+        self.connect_timeout = connect_timeout
+
+        self.client = None
+        self._client_lock = asyncio.Lock()
+        self._config_lock = asyncio.Lock()
+        self._auth: Dict[str, Any] = {}
+        self._user: Optional[Dict[str, Any]] = None
+        self._connection_error: Optional[str] = None
+        self._config_error: Optional[str] = None
+        self._logged_out = False
+        self._chats = None
+        self._chat_map = {}
+
+        self._config = self._load_effective_config()
+
+    # ------------------------------------------------------------------ 配置
+
+    def _load_effective_config(self) -> Config:
+        self._config_error = None
+        try:
+            if self.settings.config_path.is_file():
+                return load_config(str(self.settings.config_path))
+            return apply_env(Config())
+        except (ConfigError, ValueError, TypeError) as exc:
+            self._config_error = str(exc)
+            log.warning("读取配置失败，将使用默认配置: %s", exc)
+            return Config()
+
+    def runtime_config(self) -> Config:
+        """返回把 session / output_dir 解析为绝对路径后的配置副本。"""
+        config = replace(self._config)
+        session = Path(config.session).expanduser()
+        if not session.is_absolute():
+            session = self.settings.data_dir / session
+        config.session = str(session)
+
+        output = Path(config.output_dir).expanduser()
+        if not output.is_absolute():
+            output = self.settings.data_dir / output
+        config.output_dir = str(output)
+        return config
+
+    def _session_file(self) -> Path:
+        session = Path(self.runtime_config().session)
+        if not str(session).endswith(".session"):
+            session = Path(str(session) + ".session")
+        return session
+
+    def _connection_signature(self, config: Config) -> tuple:
+        session = Path(config.session).expanduser()
+        if not session.is_absolute():
+            session = self.settings.data_dir / session
+        return (
+            config.api_id,
+            config.api_hash,
+            str(session),
+            config.proxy.strip(),
+            config.connections,
+        )
+
+    def _config_ready(self) -> tuple[bool, Optional[str]]:
+        if self._config_error:
+            return False, self._config_error
+        try:
+            validate_config(self._config)
+        except ConfigError as exc:
+            return False, str(exc)
+        return True, None
+
+    def public_config(self) -> Dict[str, Any]:
+        config = self._config
+        runtime = self.runtime_config()
+        api_hash = config.api_hash or ""
+        masked = ""
+        if api_hash:
+            masked = "••••••••" + (api_hash[-4:] if len(api_hash) > 4 else "")
+        proxy = (config.proxy or "").strip()
+        try:
+            parsed_proxy = urlparse(proxy) if proxy else None
+            proxy_has_auth = bool(
+                parsed_proxy
+                and (parsed_proxy.username is not None or parsed_proxy.password is not None)
+            )
+        except ValueError:
+            proxy_has_auth = False
+        return {
+            "api_id": config.api_id,
+            "api_hash_set": bool(api_hash and api_hash != _PLACEHOLDER_HASH),
+            "api_hash_masked": masked,
+            "session": config.session,
+            "session_path": str(self._session_file()),
+            "output_dir": config.output_dir,
+            "output_dir_resolved": str(Path(runtime.output_dir).resolve()),
+            "comments_limit": config.comments_limit,
+            "proxy_masked": mask_proxy_url(proxy),
+            "proxy_set": bool(proxy),
+            "proxy_has_auth": proxy_has_auth,
+            "proxy_enabled": bool(proxy),
+            "connections": config.connections,
+            "data_dir": str(self.settings.data_dir),
+            "config_path": str(self.settings.config_path),
+            "config_file_exists": self.settings.config_path.is_file(),
+        }
+
+    def _read_raw_yaml(self) -> Dict[str, Any]:
+        if not self.settings.config_path.is_file():
+            return {}
+        try:
+            data = yaml.safe_load(
+                self.settings.config_path.read_text(encoding="utf-8")
+            )
+        except (OSError, yaml.YAMLError):
+            return {}
+        return dict(data) if isinstance(data, dict) else {}
+
+    async def update_config(self, changes: Dict[str, Any]) -> Dict[str, Any]:
+        async with self._config_lock:
+            return await self._update_config_locked(changes)
+
+    async def _update_config_locked(self, changes: Dict[str, Any]) -> Dict[str, Any]:
+        old_config = self._config
+        config = replace(old_config)
+        old_signature = self._connection_signature(old_config)
+        old_auth_signature = (
+            old_config.api_id,
+            old_config.api_hash,
+            old_signature[2],
+        )
+        file_updates: Dict[str, Any] = {}
+
+        if changes.get("api_id") is not None:
+            try:
+                api_id = int(changes["api_id"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("API ID 必须是正整数") from exc
+            if api_id <= 0:
+                raise ValueError("API ID 必须是正整数")
+            config.api_id = api_id
+            file_updates["api_id"] = api_id
+
+        api_hash = changes.get("api_hash")
+        if api_hash is not None:
+            cleaned_hash = str(api_hash).strip()
+            if cleaned_hash:
+                if cleaned_hash == _PLACEHOLDER_HASH:
+                    raise ValueError("请输入真实的 API Hash，而不是模板占位符")
+                config.api_hash = cleaned_hash
+                file_updates["api_hash"] = cleaned_hash
+
+        if changes.get("proxy") is not None:
+            proxy = str(changes["proxy"]).strip()
+            parse_proxy(proxy)  # 校验格式，错误信息由 ConfigError 提供（已脱敏）
+            config.proxy = proxy
+            file_updates["proxy"] = proxy
+
+        if changes.get("output_dir") is not None:
+            output_dir = str(changes["output_dir"]).strip()
+            if not output_dir:
+                raise ValueError("输出目录不能为空")
+            config.output_dir = output_dir
+            file_updates["output_dir"] = output_dir
+
+        if changes.get("session") is not None:
+            session = str(changes["session"]).strip()
+            if not session:
+                raise ValueError("session 名称不能为空")
+            if (
+                session in (".", "..")
+                or session.startswith("~")
+                or any(ch in session for ch in ("/", "\\", ":", "\x00"))
+                or any(ord(ch) < 32 for ch in session)
+                or ".." in Path(session).parts
+            ):
+                raise ValueError(
+                    "session 请填写数据目录内的简单名称（如 tgmsg），不能包含路径分隔符、~ 或盘符"
+                )
+            data_root = self.settings.data_dir.resolve()
+            candidate = (data_root / session).resolve()
+            if candidate.parent != data_root or candidate == data_root:
+                raise ValueError("session 必须位于数据目录内，请使用简单名称（如 tgmsg）")
+            config.session = session
+            file_updates["session"] = session
+
+        if changes.get("connections") is not None:
+            try:
+                connections = int(changes["connections"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("并行连接数必须是整数") from exc
+            if not (0 <= connections <= 20):
+                raise ValueError("并行连接数取值范围为 0-20（0 表示单连接）")
+            config.connections = connections
+            file_updates["connections"] = connections
+
+        if changes.get("comments_limit") is not None:
+            try:
+                comments_limit = int(changes["comments_limit"])
+            except (TypeError, ValueError) as exc:
+                raise ValueError("评论上限必须是整数") from exc
+            if comments_limit < 0:
+                raise ValueError("评论上限不能为负数（0 表示不限制）")
+            config.comments_limit = comments_limit
+            file_updates["comments_limit"] = comments_limit
+
+        # 只把用户显式修改的字段写回文件，避免把环境变量中的凭证落盘
+        raw = self._read_raw_yaml()
+        raw.update(file_updates)
+        try:
+            text = yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
+        except yaml.YAMLError as exc:
+            raise ConfigError(f"无法写入配置文件: {exc}") from exc
+
+        temp_path: Optional[Path] = None
+        try:
+            self.settings.config_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                dir=str(self.settings.config_path.parent),
+                prefix=self.settings.config_path.name + ".",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+                handle.write(text)
+            temp_path.replace(self.settings.config_path)
+        except OSError as exc:
+            if temp_path is not None:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise ConfigError(f"写入配置文件失败: {exc}") from exc
+
+        self._config_error = None
+        self._config = self._load_effective_config()
+        self._logged_out = False
+        new_signature = self._connection_signature(self._config)
+        new_auth_signature = (
+            self._config.api_id,
+            self._config.api_hash,
+            new_signature[2],
+        )
+        preserve_auth = old_auth_signature == new_auth_signature
+        if new_signature != old_signature:
+            await self._reset_client(
+                delete_session=False, clear_auth=not preserve_auth
+            )
+            if not preserve_auth:
+                self._chats = None
+                self._chat_map = {}
+        return self.public_config()
+
+    # ------------------------------------------------------------------ 连接
+
+    async def _ensure_client(self):
+        async with self._client_lock:
+            ready, error = self._config_ready()
+            if not ready:
+                raise NotConfiguredError(
+                    error
+                    or "尚未配置 Telegram API 凭证，请先在「设置」中填写 API ID 和 API Hash。"
+                )
+
+            existing = self.client
+            if existing is not None:
+                try:
+                    connected = existing.is_connected()
+                except Exception:  # noqa: BLE001
+                    connected = True
+                if connected:
+                    return existing
+                self.client = None
+                self._user = None
+
+            config = self.runtime_config()
+            set_connection_count(config.connections)
+            try:
+                Path(config.session).parent.mkdir(parents=True, exist_ok=True)
+                client = self._client_factory(config)
+            except Exception as exc:  # noqa: BLE001
+                raise GatewayError(f"创建 Telegram 客户端失败: {exc}") from exc
+
+            try:
+                await asyncio.wait_for(client.connect(), timeout=self.connect_timeout)
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                message = friendly_connection_error(exc)
+                self._connection_error = message
+                raise GatewayError(message) from exc
+
+            self.client = client
+            self._user = None
+            self._connection_error = None
+            log.info("已连接 Telegram")
+            return client
+
+    async def _connected(self, require_auth: bool = True):
+        client = await self._ensure_client()
+        if not require_auth:
+            return client
+        try:
+            authorized = await client.is_user_authorized()
+        except Exception as exc:  # noqa: BLE001
+            await self._reset_client()
+            raise GatewayError(friendly_connection_error(exc)) from exc
+        if not authorized:
+            self._user = None
+            raise NotAuthorizedError("尚未登录 Telegram，请先完成手机号登录。")
+        if self._user is None:
+            try:
+                me = await client.get_me()
+            except Exception as exc:  # noqa: BLE001
+                raise GatewayError(friendly_connection_error(exc)) from exc
+            self._user = serialize_user(me)
+        return client
+
+    async def _reset_client(
+        self, delete_session: bool = False, *, clear_auth: bool = True
+    ) -> None:
+        async with self._client_lock:
+            client = self.client
+            self.client = None
+            self._user = None
+            if clear_auth:
+                self._auth = {}
+            if client is not None:
+                try:
+                    await client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+        if delete_session:
+            base = str(self._session_file())
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                path = Path(base + suffix)
+                try:
+                    if path.exists():
+                        path.unlink()
+                except OSError as exc:
+                    log.warning("删除 session 文件失败 %s: %s", path, exc)
+
+    async def close(self) -> None:
+        client = self.client
+        self.client = None
+        if client is not None:
+            try:
+                await client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ------------------------------------------------------------------ 状态
+
+    def _local_status(self) -> Dict[str, Any]:
+        ready, error = self._config_ready()
+        result: Dict[str, Any] = {
+            "configured": ready,
+            "config_error": error,
+            "authorized": False,
+            "password_required": False,
+            "pending_phone": None,
+            "user": None,
+            "connection_error": None,
+            "config": self.public_config(),
+        }
+        if self._auth.get("phone"):
+            result["pending_phone"] = self._auth.get("phone")
+        if self._auth.get("needs_password"):
+            result["password_required"] = True
+        return result
+
+    async def status(self) -> Dict[str, Any]:
+        result = self._local_status()
+        ready = result["configured"]
+        if not ready:
+            return result
+        # 刚退出登录时不立即重连/重建 session 文件，等待用户发起登录
+        if self.client is None and self._logged_out:
+            return result
+
+        try:
+            client = await self._ensure_client()
+            if await client.is_user_authorized():
+                if self._user is None:
+                    me = await client.get_me()
+                    self._user = serialize_user(me)
+                result["authorized"] = True
+                result["user"] = self._user
+            else:
+                self._user = None
+        except GatewayError as exc:
+            result["connection_error"] = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            result["connection_error"] = friendly_connection_error(exc)
+        return result
+
+    # ------------------------------------------------------------------ 登录
+
+    @staticmethod
+    def _normalize_phone(phone: str) -> str:
+        cleaned = re.sub(r"[\s\-()]", "", str(phone or ""))
+        if not _PHONE_RE.match(cleaned):
+            raise ValueError("手机号格式无效，请使用国际格式，例如 +8613800138000")
+        return cleaned
+
+    async def _authorized_payload(self, client) -> Dict[str, Any]:
+        me = await client.get_me()
+        self._user = serialize_user(me)
+        self._auth = {}
+        self._connection_error = None
+        self._logged_out = False
+        return {"authorized": True, "password_required": False, "user": self._user}
+
+    async def send_code(self, phone: str) -> Dict[str, Any]:
+        cleaned = self._normalize_phone(phone)
+        self._logged_out = False
+        client = await self._ensure_client()
+        try:
+            if await client.is_user_authorized():
+                return await self._authorized_payload(client)
+            sent = await client.send_code_request(cleaned)
+        except GatewayError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(_auth_error_message(exc)) from exc
+
+        phone_code_hash = getattr(sent, "phone_code_hash", None)
+        if not phone_code_hash:
+            raise GatewayError("Telegram 未返回验证码请求标识，请重试")
+        self._auth = {
+            "phone": cleaned,
+            "phone_code_hash": phone_code_hash,
+            "needs_password": False,
+        }
+        return {
+            "sent": True,
+            "authorized": False,
+            "phone": cleaned,
+            "timeout": getattr(sent, "timeout", None),
+        }
+
+    async def verify_code(self, code: str) -> Dict[str, Any]:
+        pending = self._auth
+        if not pending.get("phone_code_hash") or not pending.get("phone"):
+            raise ValueError("请先发送验证码")
+        code = str(code or "").strip()
+        if not code:
+            raise ValueError("请输入验证码")
+
+        client = await self._ensure_client()
+        try:
+            await client.sign_in(
+                phone=pending["phone"],
+                code=code,
+                phone_code_hash=pending["phone_code_hash"],
+            )
+        except errors.SessionPasswordNeededError:
+            pending["needs_password"] = True
+            pending["phone_code_hash"] = None
+            return {"authorized": False, "password_required": True, "user": None}
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(_auth_error_message(exc)) from exc
+
+        return await self._authorized_payload(client)
+
+    async def verify_password(self, password: str) -> Dict[str, Any]:
+        if not self._auth.get("needs_password"):
+            raise ValueError("当前无需输入两步验证密码")
+        if not password:
+            raise ValueError("请输入两步验证密码")
+        client = await self._ensure_client()
+        try:
+            await client.sign_in(password=password)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(_auth_error_message(exc)) from exc
+        return await self._authorized_payload(client)
+
+    async def logout(self) -> Dict[str, Any]:
+        remote_logout = True
+        async with self._client_lock:
+            client = self.client
+            self.client = None
+            self._user = None
+            self._auth = {}
+            self._chats = None
+            self._chat_map = {}
+            if client is not None:
+                try:
+                    await asyncio.wait_for(client.log_out(), timeout=8)
+                except Exception as exc:  # noqa: BLE001
+                    remote_logout = False
+                    log.warning("Telegram 远端注销失败，仅清理本地会话: %s", exc)
+                try:
+                    await asyncio.wait_for(client.disconnect(), timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+        base = str(self._session_file())
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            path = Path(base + suffix)
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError as exc:
+                log.warning("删除 session 文件失败 %s: %s", path, exc)
+        self._logged_out = True
+        self._connection_error = None
+        result = self._local_status()
+        result["remote_logout"] = remote_logout
+        return result
+
+    # ------------------------------------------------------------------ 聊天与消息
+
+    async def list_chats(
+        self,
+        *,
+        keyword: str = "",
+        chat_type: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+        include_archived: bool = True,
+        refresh: bool = False,
+    ) -> Dict[str, Any]:
+        normalized_type = normalize_chat_type(chat_type) if chat_type else None
+        if page_size <= 0:
+            raise ValueError("page_size 必须大于 0")
+        if page < 1:
+            raise ValueError("page 必须大于等于 1")
+
+        client = await self._connected()
+        if self._chats is None or refresh:
+            try:
+                entries = await fetch_chats(client, include_archived=True)
+            except Exception as exc:  # noqa: BLE001
+                if is_connection_error(exc):
+                    await self._reset_client()
+                    raise GatewayError(friendly_connection_error(exc)) from exc
+                raise GatewayError(f"读取聊天列表失败: {exc}") from exc
+            self._chats = entries
+            self._chat_map = {entry.id: entry for entry in entries}
+
+        all_entries = self._chats
+        entries = (
+            all_entries
+            if include_archived
+            else [entry for entry in all_entries if not entry.archived]
+        )
+        keyword_filtered = filter_chats(entries, keyword=keyword or "", chat_type=None)
+        type_counts: Dict[str, int] = {}
+        for entry in keyword_filtered:
+            type_counts[entry.chat_type] = type_counts.get(entry.chat_type, 0) + 1
+        filtered = (
+            [entry for entry in keyword_filtered if entry.chat_type == normalized_type]
+            if normalized_type
+            else keyword_filtered
+        )
+        chat_page = paginate_chats(filtered, page, page_size)
+        return {
+            "items": [serialize_chat_entry(entry) for entry in chat_page.items],
+            "page": chat_page.page,
+            "pages": chat_page.pages,
+            "total": chat_page.total,
+            "page_size": chat_page.page_size,
+            "all_total": len(all_entries),
+            "keyword_total": len(keyword_filtered),
+            "archived_count": sum(1 for entry in all_entries if entry.archived),
+            "type_counts": type_counts,
+            "keyword": keyword or "",
+            "chat_type": normalized_type,
+            "include_archived": include_archived,
+        }
+
+    async def list_messages(
+        self, chat_id: str, *, offset_id: int = 0, limit: int = 20
+    ) -> Dict[str, Any]:
+        if limit <= 0 or limit > 100:
+            raise ValueError("limit 取值范围为 1-100")
+        if offset_id < 0:
+            raise ValueError("offset_id 不能为负数")
+
+        client = await self._connected()
+        chat_ref: ChatRef = parse_chat_ref(str(chat_id))
+        entry = self._chat_map.get(chat_ref) if isinstance(chat_ref, int) else None
+        if entry is not None:
+            entity = entry.entity
+        else:
+            try:
+                entity = await resolve_chat(client, chat_ref)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+            except Exception as exc:  # noqa: BLE001
+                if is_connection_error(exc):
+                    await self._reset_client()
+                    raise GatewayError(friendly_connection_error(exc)) from exc
+                raise GatewayError(f"获取聊天失败: {exc}") from exc
+
+        try:
+            fetched = await client.get_messages(
+                entity, limit=limit + 1, offset_id=offset_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            if is_connection_error(exc):
+                await self._reset_client()
+                raise GatewayError(friendly_connection_error(exc)) from exc
+            raise GatewayError(f"读取消息失败: {exc}") from exc
+
+        valid = [
+            msg
+            for msg in (fetched or [])
+            if msg is not None and not isinstance(msg, types.MessageEmpty)
+        ]
+        has_more = len(valid) > limit
+        items = valid[:limit]
+        next_offset_id = items[-1].id if (items and has_more) else None
+        return {
+            "chat": serialize_chat_info(entity),
+            "items": [serialize_message_summary(msg, entity) for msg in items],
+            "has_more": has_more,
+            "next_offset_id": next_offset_id,
+            "offset_id": offset_id,
+            "limit": limit,
+        }
+
+    async def download_message(
+        self,
+        target: MessageTarget,
+        output_dir: Any,
+        *,
+        album: bool = False,
+        comments: bool = False,
+        comments_limit: Optional[int] = 100,
+        no_media: bool = False,
+        quality: Optional[str] = None,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Dict[str, Any]:
+        client = await self._connected()
+        entity = None
+        if isinstance(target.chat, int):
+            entry = self._chat_map.get(target.chat)
+            if entry is not None:
+                entity = entry.entity
+        if entity is None:
+            try:
+                entity = await resolve_chat(client, target.chat)
+            except Exception as exc:  # noqa: BLE001
+                if is_connection_error(exc):
+                    await self._reset_client()
+                    raise GatewayError(friendly_connection_error(exc)) from exc
+                raise GatewayError(str(exc)) from exc
+
+        try:
+            return await self._download_fn(
+                client,
+                target,
+                output_dir,
+                entity=entity,
+                album=album,
+                comments=comments,
+                comments_limit=comments_limit,
+                no_media=no_media,
+                quiet=True,
+                quality=quality,
+                progress_callback=progress_callback,
+            )
+        except QualityNotFoundError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if is_connection_error(exc):
+                raise GatewayError(friendly_connection_error(exc)) from exc
+            raise

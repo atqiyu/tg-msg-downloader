@@ -1,0 +1,223 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test before packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+      - run: python -m unittest discover -s tests -v
+
+  build-windows:
+    name: Build Windows installer & portable
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Resolve version
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          if ("${{ github.ref_type }}" -ne 'tag') {
+            $version = python -c "import tgmsg; print(tgmsg.__version__)"
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Version: $version"
+
+      - name: Build standalone executable with PyInstaller
+        run: python packaging/build.py
+
+      - name: Smoke-test frozen executable
+        shell: pwsh
+        run: |
+          $dataDir = Join-Path $env:RUNNER_TEMP "tgmsg-smoke"
+          $proc = Start-Process -FilePath "dist\pyinstaller\tgmsg-web\tgmsg-web.exe" `
+            -ArgumentList "--no-browser", "--data-dir", $dataDir, "--port", "8765", "--strict-port" `
+            -PassThru
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              try {
+                $health = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
+                if ($health.ok) { $ok = $true; break }
+              } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $ok) { throw "Frozen executable did not start" }
+            $page = Invoke-WebRequest -Uri "http://127.0.0.1:8765/" -UseBasicParsing -TimeoutSec 5
+            if ($page.Content -notmatch "tg-msg-downloader") { throw "Frontend static files missing in frozen build" }
+            $status = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/status" -TimeoutSec 5
+            if ($status.version -ne $env:VERSION) { throw "Version mismatch: $($status.version) != $env:VERSION" }
+            Write-Host "Frozen smoke test passed (version $($status.version))"
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $installer = Join-Path $env:RUNNER_TEMP "innosetup-6.7.4.exe"
+            $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+            Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
+            $proc = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-" -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "Inno Setup installer exited with $($proc.ExitCode)" }
+          }
+          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after installing Inno Setup" }
+          Write-Host "ISCC: $iscc"
+
+      - name: Package portable zip and installer
+        run: python packaging/windows/package.py "$env:VERSION" "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+
+      - name: List release assets
+        run: Get-ChildItem release | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: release/*
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux deb & portable
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install system packaging tools
+        run: sudo apt-get update && sudo apt-get install -y dpkg-dev
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Resolve version
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(python -c 'import tgmsg; print(tgmsg.__version__)')"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Version: $VERSION"
+
+      - name: Build standalone executable with PyInstaller
+        run: python packaging/build.py
+
+      - name: Smoke-test frozen executable
+        run: |
+          ./dist/pyinstaller/tgmsg-web/tgmsg-web --no-browser --data-dir "$RUNNER_TEMP/tgmsg-smoke" --port 8765 --strict-port &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          OK=0
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8765/api/health >/dev/null 2>&1; then OK=1; break; fi
+            sleep 0.5
+          done
+          if [ "$OK" != "1" ]; then echo "Frozen executable did not start"; exit 1; fi
+          curl -fsS http://127.0.0.1:8765/ | grep -q "tg-msg-downloader"
+          curl -fsS http://127.0.0.1:8765/api/status | python -c "import json,sys; d=json.load(sys.stdin); assert d['version']==sys.argv[1], d; print('Frozen smoke test passed', d['version'])" "$VERSION"
+          kill $SERVER_PID || true
+          wait $SERVER_PID 2>/dev/null || true
+
+      - name: Package tar.gz and .deb
+        run: bash packaging/linux/package.sh "$VERSION"
+
+      - name: List release assets
+        run: ls -lh release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: release
+      - name: List assets
+        run: ls -lh release
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "TG Message Downloader $GITHUB_REF_NAME" \
+            --generate-notes
