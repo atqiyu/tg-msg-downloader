@@ -18,12 +18,8 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { ChatItem, ChatListResponse } from "../types";
-import {
-  chatTypeLabel,
-  formatRelative,
-  gradientFor,
-  initialsFor,
-} from "../format";
+import { chatTypeLabel, formatRelative } from "../format";
+import { ChatAvatar } from "../components/ChatAvatar";
 
 const TYPE_FILTERS: Array<{ value: string | null; label: string }> = [
   { value: null, label: "全部" },
@@ -310,12 +306,13 @@ export function ChatsPage() {
               className="chat-card"
               onClick={() => navigate(`/chats/${chat.id}`, { state: { chat } })}
             >
-              <div
-                className="avatar avatar-md"
-                style={{ background: gradientFor(chat.id) }}
-              >
-                {initialsFor(chat.title)}
-              </div>
+              <ChatAvatar
+                chatId={chat.id}
+                title={chat.title || "(无标题)"}
+                hasPhoto={chat.has_photo}
+                photoId={chat.photo_id}
+                size="md"
+              />
               <div className="chat-card-body">
                 <div className="chat-card-title-row">
                   <span className="chat-card-title" title={chat.title}>

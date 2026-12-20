@@ -167,6 +167,25 @@ export function previewUrl(artifactUrl: string): string {
   return `${artifactUrl}${artifactUrl.includes("?") ? "&" : "?"}inline=1`;
 }
 
+export function avatarUrl(
+  chatId: string | number,
+  photoId?: string | number | null,
+): string {
+  const base = `/api/chats/${encodeURIComponent(String(chatId))}/avatar`;
+  return photoId ? `${base}?v=${encodeURIComponent(String(photoId))}` : base;
+}
+
+export function thumbnailUrl(
+  chatId: string | number,
+  messageId: number,
+  version?: string | number | null,
+): string {
+  const base = `/api/chats/${encodeURIComponent(String(chatId))}/messages/${messageId}/thumbnail`;
+  return version !== null && version !== undefined
+    ? `${base}?v=${encodeURIComponent(String(version))}`
+    : base;
+}
+
 export function chatTypeLabel(type: string): string {
   switch (type) {
     case "channel":

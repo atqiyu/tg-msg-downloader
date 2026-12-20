@@ -552,6 +552,7 @@ button:disabled {
 }
 
 .avatar {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -559,9 +560,29 @@ button:disabled {
   color: #fff;
   font-weight: 700;
   flex-shrink: 0;
+  overflow: hidden;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
   user-select: none;
+}
+.avatar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  pointer-events: none;
+}
+.avatar-initials {
+  line-height: 1;
+}
+.avatar-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 .avatar-sm {
   width: 36px;
@@ -2770,6 +2791,12 @@ button:disabled {
   font-size: 11.5px;
   color: var(--muted-2);
 }
+.message-content {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  margin-top: 7px;
+}
 .message-text {
   margin-top: 7px;
   font-size: 13.5px;
@@ -2782,9 +2809,77 @@ button:disabled {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.message-content .message-text {
+  margin-top: 0;
+  flex: 1;
+  min-width: 0;
+}
+.message-content.has-thumb .message-text {
+  padding-top: 2px;
+}
 .message-text.muted {
   color: var(--muted-2);
   font-style: italic;
+}
+.message-thumb {
+  position: relative;
+  display: block;
+  width: 176px;
+  height: 124px;
+  flex-shrink: 0;
+  padding: 0;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: rgba(15, 25, 45, 0.85);
+  color: var(--muted);
+  font: inherit;
+}
+.message-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.25s ease;
+}
+.message-thumb-btn {
+  cursor: pointer;
+  transition:
+    border-color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+.message-thumb-btn:hover {
+  border-color: rgba(110, 160, 255, 0.55);
+  box-shadow: 0 0 0 3px rgba(91, 140, 255, 0.12);
+}
+.message-thumb-btn:hover img {
+  transform: scale(1.03);
+}
+.message-thumb-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.message-thumb-play {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background: rgba(5, 10, 20, 0.2);
+  pointer-events: none;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.55));
+}
+.message-thumb-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11.5px;
 }
 .message-foot {
   display: flex;
@@ -3634,6 +3729,15 @@ button:disabled {
   }
   .message-date-col {
     width: 54px;
+  }
+  .message-content.has-thumb {
+    flex-direction: column;
+    gap: 9px;
+  }
+  .message-content.has-thumb .message-thumb {
+    width: 100%;
+    max-width: 320px;
+    height: 172px;
   }
   .message-id {
     margin-left: 0;

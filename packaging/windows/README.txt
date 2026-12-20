@@ -23,6 +23,17 @@ Windows 11 ARM64 设备，如骁龙本）。
   set TGMSG_DATA_DIR=D:\tgmsg-data
   tgmsg-web.exe
 
+更新版本
+--------
+直接运行新版安装程序覆盖安装，或解压新版便携包覆盖程序目录即可。
+登录 session、配置和下载记录保存在 %APPDATA%\tg-msg-downloader，不会因更新被删除，
+一般无需重新登录或输入验证码。
+
+更新前请关闭程序窗口，不要点击页面中的“退出登录”（会注销会话并删除 session 文件）。
+如果之前自定义了 --data-dir 或 TGMSG_DATA_DIR，更新后请继续使用相同的目录。
+换电脑迁移时，先关闭程序，再复制数据目录中的 config.yaml 与 *.session 文件。
+这些文件包含登录凭证，请勿分享。
+
 命令行参数
 ----------
   tgmsg-web.exe --port 8765          指定端口（默认 8765，被占用时自动顺延）

@@ -14,6 +14,7 @@ from ..metadata import (
     message_link,
     to_local_iso,
 )
+from .media import profile_photo_id, thumbnail_meta
 
 MEDIA_LABELS = {
     "text": "文本",
@@ -80,6 +81,7 @@ def serialize_user(me) -> Optional[Dict[str, Any]]:
 
 
 def serialize_chat_entry(entry) -> Dict[str, Any]:
+    photo_id = profile_photo_id(entry.entity)
     return {
         "id": entry.id,
         "raw_id": entry.raw_id,
@@ -90,6 +92,8 @@ def serialize_chat_entry(entry) -> Dict[str, Any]:
         "archived": bool(entry.archived),
         "unread": int(entry.unread or 0),
         "date": to_local_iso(entry.date),
+        "has_photo": photo_id is not None,
+        "photo_id": str(photo_id) if photo_id is not None else None,
     }
 
 
@@ -98,6 +102,7 @@ def serialize_chat_info(entity) -> Dict[str, Any]:
         marked_id = utils.get_peer_id(entity)
     except Exception:  # noqa: BLE001
         marked_id = getattr(entity, "id", 0)
+    photo_id = profile_photo_id(entity)
     return {
         "id": marked_id,
         "title": entity_title(entity),
@@ -106,6 +111,8 @@ def serialize_chat_info(entity) -> Dict[str, Any]:
             entity_type(entity), entity_type(entity)
         ),
         "username": entity_username(entity),
+        "has_photo": photo_id is not None,
+        "photo_id": str(photo_id) if photo_id is not None else None,
     }
 
 
@@ -123,6 +130,7 @@ def serialize_message_summary(message, entity=None) -> Dict[str, Any]:
     preview = text if len(text) <= 180 else text[:179] + "…"
     media = getattr(message, "media", None)
     has_media = media is not None and kind not in ("text",)
+    has_thumbnail, thumbnail_version = thumbnail_meta(message)
     replies = getattr(message, "replies", None)
     return {
         "id": getattr(message, "id", 0),
@@ -130,6 +138,10 @@ def serialize_message_summary(message, entity=None) -> Dict[str, Any]:
         "media_type": kind,
         "media_label": MEDIA_LABELS.get(kind, kind),
         "has_media": has_media,
+        "has_thumbnail": has_thumbnail,
+        "thumbnail_version": (
+            str(thumbnail_version) if thumbnail_version is not None else None
+        ),
         "text": preview,
         "sender": _sender_name(message),
         "grouped_id": getattr(message, "grouped_id", None),

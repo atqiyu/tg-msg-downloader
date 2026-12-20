@@ -29,15 +29,11 @@ import {
 } from "lucide-react";
 import { api } from "../api";
 import type { ChatInfo, ChatItem, MessageItem, MessagesResponse } from "../types";
-import {
-  formatRelative,
-  formatShortDate,
-  formatTime,
-  gradientFor,
-  initialsFor,
-} from "../format";
+import { formatRelative, formatShortDate, formatTime } from "../format";
 import { ChatTypeIcon } from "./ChatsPage";
+import { ChatAvatar } from "../components/ChatAvatar";
 import { DownloadOptionsDialog } from "../components/DownloadOptionsDialog";
+import { MessageThumbnail } from "../components/MessageThumbnail";
 
 function MediaKindIcon({ type }: { type: string }) {
   switch (type) {
@@ -154,6 +150,8 @@ function ChatMessagesView({
           chat_type: initialChat.chat_type,
           chat_type_label: initialChat.chat_type_label,
           username: initialChat.username,
+          has_photo: initialChat.has_photo,
+          photo_id: initialChat.photo_id,
         }
       : null);
 
@@ -171,12 +169,14 @@ function ChatMessagesView({
         >
           <ArrowLeft size={19} />
         </button>
-        <div
-          className="avatar avatar-md"
-          style={{ background: gradientFor(chatInfo?.id ?? chatId) }}
-        >
-          {initialsFor(chatTitle)}
-        </div>
+        <ChatAvatar
+          chatId={chatInfo?.id ?? chatId}
+          title={chatTitle}
+          hasPhoto={chatInfo?.has_photo}
+          photoId={chatInfo?.photo_id}
+          size="md"
+          loading="eager"
+        />
         <div className="chat-header-info">
           <div className="chat-header-title-row">
             <h1 title={chatTitle}>{chatTitle}</h1>
@@ -314,8 +314,21 @@ function ChatMessagesView({
                   <span className="message-sender">{message.sender || "未知发送者"}</span>
                   <span className="message-id">#{message.id}</span>
                 </div>
-                <div className={`message-text ${message.text ? "" : "muted"}`}>
-                  {message.text || "（无文本内容）"}
+                <div
+                  className={`message-content ${message.has_thumbnail ? "has-thumb" : ""}`}
+                >
+                  {message.has_thumbnail && (
+                    <MessageThumbnail
+                      chatId={chatInfo?.id ?? chatId}
+                      message={message}
+                      onClick={() => setSelected(message)}
+                    />
+                  )}
+                  {(message.text || !message.has_thumbnail) && (
+                    <div className={`message-text ${message.text ? "" : "muted"}`}>
+                      {message.text || "（无文本内容）"}
+                    </div>
+                  )}
                 </div>
                 <div className="message-foot">
                   <div className="message-stats">

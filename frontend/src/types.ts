@@ -56,6 +56,8 @@ export interface ChatItem {
   archived: boolean;
   unread: number;
   date: string | null;
+  has_photo: boolean;
+  photo_id: string | null;
 }
 
 export interface ChatListResponse {
@@ -79,6 +81,8 @@ export interface ChatInfo {
   chat_type: string;
   chat_type_label: string;
   username: string | null;
+  has_photo?: boolean;
+  photo_id?: string | null;
 }
 
 export interface MessageItem {
@@ -87,6 +91,8 @@ export interface MessageItem {
   media_type: string;
   media_label: string;
   has_media: boolean;
+  has_thumbnail: boolean;
+  thumbnail_version: string | null;
   text: string;
   sender: string;
   grouped_id: number | null;

@@ -11,7 +11,7 @@
 
 ## 功能
 
-- **WebUI**：仪表盘/下载页、聊天列表（分页、关键词搜索、类型过滤、归档开关）、聊天消息浏览（游标分页、按消息下载）、下载记录、设置页
+- **WebUI**：仪表盘/下载页、聊天列表（分页、关键词搜索、类型过滤、归档开关、真实聊天头像）、聊天消息浏览（游标分页、按消息下载、图片/视频等媒体缩略图）、下载记录、设置页
 - **实时进度**：后台任务通过 SSE 推送下载进度、速度、剩余时间与执行日志，支持取消任务
 - **下载方式**：
   - 公开频道/群组链接：`https://t.me/<username>/<消息ID>`
@@ -192,13 +192,14 @@ export TG_CONNECTIONS=8
 | 页面 | 功能 |
 |------|------|
 | **下载消息** | 输入消息链接或「聊天 + 消息 ID」，选择视频画质、相册、评论、仅元数据等选项后提交；下方实时显示任务进度、速度、剩余时间和结果预览（图片/视频/音频、文件下载、JSON/TXT 元数据） |
-| **聊天浏览** | 分页列出当前账号全部聊天/频道/群组/私聊；支持关键词搜索（匹配名称、`@用户名`、ID，空格分隔多词需同时命中）、类型过滤、是否包含归档；点击聊天进入消息列表 |
-| **消息列表** | 按时间倒序游标分页浏览，显示媒体类型、发送者、文本摘要、浏览/转发/评论提示；点击某条消息右侧「下载」可选择该条消息的画质、相册、评论等选项 |
+| **聊天浏览** | 分页列出当前账号全部聊天/频道/群组/私聊，显示真实头像（无头像时回退为渐变色首字母）；支持关键词搜索（匹配名称、`@用户名`、ID，空格分隔多词需同时命中）、类型过滤、是否包含归档；点击聊天进入消息列表 |
+| **消息列表** | 按时间倒序游标分页浏览，显示媒体类型、发送者、文本摘要、浏览/转发/评论提示；图片、视频、贴纸、GIF、网页预览等带封面消息按需加载缩略图（点击缩略图也可打开下载选项）；点击某条消息右侧「下载」可选择该条消息的画质、相册、评论等选项 |
 | **下载记录** | 查看全部/进行中/已完成/失败/已取消任务，重新预览或下载文件；记录保留最近 80 条 |
 | **设置** | 修改 API 凭证、代理、并行连接数、默认评论上限、输出目录、session 名称；查看当前账号并退出登录 |
 
 - 最多同时下载 2 个任务，其余任务排队；下载过程中可在任务卡片上取消。
 - 点击任务的「查看详情」可查看完整元数据（`message.json`）、媒体信息、可用视频版本列表和执行日志。
+- 聊天头像和消息缩略图均为按需加载（仅页面真正显示时请求 Telegram），后端按聊天/媒体 ID 做有界内存缓存，浏览器也会缓存 1 小时；缩略图下载走单连接原生流程，不会为每张小图建立多条并行连接。
 - 设置页修改连接相关配置时会重建 Telegram 连接；存在进行中的任务时需先完成或取消任务。
 
 ### 数据目录与安全
@@ -360,6 +361,7 @@ tg-msg-downloader/
 │   └── web/
 │       ├── app.py        # FastAPI 应用、API 路由、本地访问防护、SSE、文件服务
 │       ├── gateway.py    # 配置/登录/聊天/消息/下载的 Telethon 网关
+│       ├── media.py      # 头像/缩略图提取、MIME 识别与内存缓存
 │       ├── tasks.py      # 后台下载任务、进度、取消、历史与订阅
 │       ├── serializers.py
 │       ├── settings.py   # 数据目录与 Web 设置
@@ -368,7 +370,7 @@ tg-msg-downloader/
 │   ├── src/
 │   │   ├── App.tsx / Workspace.tsx / AppContext.tsx
 │   │   ├── api.ts / types.ts / format.ts / styles.css
-│   │   ├── components/   # 登录引导、侧边栏、任务卡片、详情弹窗、下载选项弹窗
+│   │   ├── components/   # 登录引导、侧边栏、头像/缩略图、任务卡片、详情弹窗、下载选项弹窗
 │   │   └── pages/        # 下载、聊天列表、消息浏览、下载记录、设置
 │   ├── package.json
 │   └── vite.config.ts
@@ -424,7 +426,7 @@ bash packaging/linux/package.sh
 ### 发布新版本
 
 1. 修改 `tgmsg/__init__.py`、`pyproject.toml`、`frontend/package.json`（以及 `package-lock.json`）中的版本号并提交。
-2. 推送标签：`git tag v0.5.1 && git push origin v0.5.1`。
+2. 推送标签：`git tag v0.6.0 && git push origin v0.6.0`。
 3. GitHub Actions 会运行测试，并在 `windows-latest`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm` 上原生构建、对冻结构建做冒烟测试，然后自动创建 GitHub Release，上传：
    - `tg-msg-downloader-setup-<版本>-windows-x64.exe` / `...-windows-arm64.exe`（Windows 一键安装程序）
    - `tgmsg-web-<版本>-windows-x64-portable.zip` / `...-windows-arm64-portable.zip`（Windows 便携版）
@@ -482,6 +484,28 @@ Telethon 是直接连接 Telegram 数据中心的 IP（如 `149.154.167.51:443`�
 ### 9. Web 版和 CLI 的配置会冲突吗？
 
 两者共用 `config.yaml`、session 与输出目录（源码模式下均在项目当前目录；打包版在用户数据目录）。建议不要同时用 CLI 和 Web 进程操作同一个 session 文件；需要并行使用时可以复制一份数据目录或修改 `session` 名称。
+
+### 10. 更新到新版本需要重新登录吗？
+
+不需要。程序文件和用户数据分开存放，覆盖安装/升级只会替换程序文件，原 `config.yaml` 与登录 session 会保留：
+
+- Windows 安装版：程序在 `%LOCALAPPDATA%\Programs\tg-msg-downloader`，数据在 `%APPDATA%\tg-msg-downloader`
+- Linux：程序在 `~/.local/share/tgmsg-web`（deb 为 `/opt/tgmsg-web`），数据在 `${XDG_DATA_HOME:-~/.local/share}/tg-msg-downloader`
+- 便携版和源码运行的数据同样不会随程序文件替换而删除
+
+更新步骤：
+
+1. 关闭正在运行的程序窗口（不要点击页面里的「退出登录」，那会注销会话并删除 session 文件）。
+2. 下载新版并覆盖安装/解压：
+   - Windows 安装版：直接运行新版 `setup-*.exe` 覆盖安装；便携版解压覆盖程序目录
+   - Linux：重新运行新版包中的 `./install.sh`，或执行 `sudo apt install ./tgmsg-web_<新版本>_<架构>.deb`
+3. 启动后会继续读取原来的 `config.yaml` 和 session，无需重新输入验证码。
+
+注意事项：
+
+- 如果旧版使用了自定义 `--data-dir` 或 `TGMSG_DATA_DIR`，更新后要继续使用相同的参数或目录，否则会读不到原 session。
+- 如果手动点了「退出登录」、删除了 session 文件，或者该会话已在 Telegram「设备」中被移除，则需要重新验证。
+- 换电脑/迁移数据时：先关闭程序，再复制数据目录中的 `config.yaml` 和 `<session 名称>.session`（默认 `tgmsg.session`；如果存在同名的 `-journal` / `-wal` / `-shm` 文件也一并复制）到新位置的数据目录。这些文件包含登录凭证，请勿分享给他人。
 
 ## 说明
 

@@ -25,6 +25,8 @@ class ApiFakeGateway:
         self.password_required = False
         self.pending_phone = None
         self.connection_error = None
+        self.avatar_bytes = b"\xff\xd8\xff\xe0avatar-jpeg"
+        self.thumbnail_bytes = b"\xff\xd8\xff\xe1thumbnail-jpeg"
         self.user = {
             "id": 777,
             "name": "Test User",
@@ -59,6 +61,8 @@ class ApiFakeGateway:
                 "archived": False,
                 "unread": 0,
                 "date": "2026-01-01T12:00:00+08:00",
+                "has_photo": True,
+                "photo_id": "555",
             },
             {
                 "id": -100222,
@@ -70,6 +74,8 @@ class ApiFakeGateway:
                 "archived": False,
                 "unread": 3,
                 "date": "2026-01-01T11:00:00+08:00",
+                "has_photo": False,
+                "photo_id": None,
             },
             {
                 "id": -100333,
@@ -81,6 +87,8 @@ class ApiFakeGateway:
                 "archived": True,
                 "unread": 0,
                 "date": "2025-12-01T10:00:00+08:00",
+                "has_photo": False,
+                "photo_id": None,
             },
         ]
         self.messages = [
@@ -90,6 +98,8 @@ class ApiFakeGateway:
                 "media_type": "text",
                 "media_label": "文本",
                 "has_media": False,
+                "has_thumbnail": False,
+                "thumbnail_version": None,
                 "text": f"message {mid}",
                 "sender": "Author",
                 "grouped_id": None,
@@ -239,6 +249,8 @@ class ApiFakeGateway:
                 "chat_type": "channel",
                 "chat_type_label": "频道",
                 "username": "technews",
+                "has_photo": True,
+                "photo_id": "555",
             },
             "items": items,
             "has_more": has_more,
@@ -246,6 +258,18 @@ class ApiFakeGateway:
             "offset_id": offset_id,
             "limit": limit,
         }
+
+    async def get_chat_avatar(self, chat_id):
+        self.calls.append(("get_chat_avatar", chat_id))
+        if self.avatar_bytes is None:
+            return None
+        return self.avatar_bytes, "image/jpeg"
+
+    async def get_message_thumbnail(self, chat_id, message_id):
+        self.calls.append(("get_message_thumbnail", chat_id, message_id))
+        if self.thumbnail_bytes is None:
+            return None
+        return self.thumbnail_bytes, "image/jpeg"
 
     async def download_message(self, target, output_dir, **kwargs):
         progress_callback = kwargs.get("progress_callback")
@@ -479,6 +503,54 @@ class WebApiTests(unittest.TestCase):
 
         bad_limit = self.client.get("/api/chats/-100111/messages?limit=0")
         self.assertEqual(bad_limit.status_code, 422)
+
+    def test_chat_avatar_and_message_thumbnail_endpoints(self):
+        chat_list = self.client.get("/api/chats").json()
+        self.assertTrue(chat_list["items"][0]["has_photo"])
+        self.assertEqual(chat_list["items"][0]["photo_id"], "555")
+
+        avatar = self.client.get("/api/chats/-100111/avatar?v=555")
+        self.assertEqual(avatar.status_code, 200)
+        self.assertEqual(avatar.content, self.gateway.avatar_bytes)
+        self.assertEqual(avatar.headers["content-type"], "image/jpeg")
+        self.assertEqual(avatar.headers["cache-control"], "private, max-age=3600")
+        self.assertEqual(avatar.headers["x-content-type-options"], "nosniff")
+        self.assertIn("sandbox", avatar.headers["content-security-policy"])
+        self.assertIn(("get_chat_avatar", "-100111"), self.gateway.calls)
+
+        thumb = self.client.get("/api/chats/-100111/messages/105/thumbnail?v=501")
+        self.assertEqual(thumb.status_code, 200)
+        self.assertEqual(thumb.content, self.gateway.thumbnail_bytes)
+        self.assertEqual(thumb.headers["content-type"], "image/jpeg")
+        self.assertEqual(thumb.headers["cache-control"], "private, max-age=3600")
+        self.assertIn(
+            ("get_message_thumbnail", "-100111", 105), self.gateway.calls
+        )
+
+        self.assertEqual(
+            self.client.get("/api/chats/-100111/messages/0/thumbnail").status_code, 404
+        )
+
+        self.gateway.avatar_bytes = None
+        self.gateway.thumbnail_bytes = None
+        missing_avatar = self.client.get("/api/chats/-100111/avatar")
+        self.assertEqual(missing_avatar.status_code, 404)
+        self.assertEqual(missing_avatar.headers["cache-control"], "no-store")
+        self.assertIn("头像", missing_avatar.json()["detail"])
+        missing_thumb = self.client.get("/api/chats/-100111/messages/105/thumbnail")
+        self.assertEqual(missing_thumb.status_code, 404)
+        self.assertEqual(missing_thumb.headers["cache-control"], "no-store")
+        self.assertIn("缩略图", missing_thumb.json()["detail"])
+
+        evil = self.client.get(
+            "/api/chats/-100111/avatar", headers={"host": "evil.example"}
+        )
+        self.assertEqual(evil.status_code, 403)
+        cross_site = self.client.get(
+            "/api/chats/-100111/messages/105/thumbnail",
+            headers={"sec-fetch-site": "cross-site"},
+        )
+        self.assertEqual(cross_site.status_code, 403)
 
     def test_download_by_link_artifacts_files_and_sse(self):
         response = self.client.post(

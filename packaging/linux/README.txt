@@ -42,6 +42,16 @@ arm64 适用于 aarch64/arm64 系统。需要 glibc 2.35 及以上
 配置、session、下载文件保存在：
   ${XDG_DATA_HOME:-~/.local/share}/tg-msg-downloader
 
+更新版本
+--------
+直接更新程序文件即可保留登录状态，无需重新登录和验证：
+  - tar.gz 一键安装：运行新版目录中的 ./install.sh（只替换 ~/.local/share/tgmsg-web）
+  - .deb 安装包：sudo apt install ./tgmsg-web_<新版本>_<架构>.deb
+  - 直接运行便携版：解压新版并替换程序目录
+配置和 session 位于上述用户数据目录，不会被覆盖。
+更新前请关闭程序窗口，不要点击页面中的“退出登录”（会注销会话并删除 session 文件）。
+如果之前自定义了 --data-dir 或 TGMSG_DATA_DIR，更新后请继续使用相同的目录。
+
 命令行参数
 ----------
   tgmsg-web --port 8765          指定端口（默认 8765，被占用时自动顺延）

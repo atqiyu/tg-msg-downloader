@@ -7,9 +7,11 @@ import errno
 import logging
 import re
 import tempfile
+import time
+from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import yaml
@@ -29,6 +31,14 @@ from ..fast_download import set_connection_count
 from ..links import ChatRef, LinkParseError, MessageTarget, parse_chat_ref
 from ..metadata import QualityNotFoundError
 from ..telegram import create_client, resolve_chat
+from .media import (
+    BoundedByteCache,
+    download_message_thumbnail,
+    entity_cache_key,
+    profile_photo_id,
+    sniff_image_mime,
+    thumbnail_meta,
+)
 from .serializers import (
     serialize_chat_entry,
     serialize_chat_info,
@@ -66,6 +76,13 @@ _NETWORK_ERRNOS = {
     errno.ECONNABORTED,
     errno.EPIPE,
 }
+
+_STALE_FILE_REF_ERRORS = (
+    errors.FileReferenceExpiredError,
+    errors.FileReferenceEmptyError,
+    errors.FileReferenceInvalidError,
+    errors.FilerefUpgradeNeededError,
+)
 
 
 def is_connection_error(exc: BaseException) -> bool:
@@ -163,6 +180,24 @@ class TelegramGateway:
         self._logged_out = False
         self._chats = None
         self._chat_map = {}
+
+        # 头像与缩略图是惰性拉取的：仅在页面真正显示图片时才请求 Telegram。
+        self._media_semaphore = asyncio.Semaphore(6)
+        self._avatar_cache = BoundedByteCache(
+            max_entries=256, max_bytes=12 * 1024 * 1024
+        )
+        self._thumb_cache = BoundedByteCache(
+            max_entries=512, max_bytes=32 * 1024 * 1024
+        )
+        self._message_cache: "OrderedDict[Tuple[str, int], Any]" = OrderedDict()
+        self._message_cache_limit = 600
+        self._entity_cache: "OrderedDict[str, Any]" = OrderedDict()
+        self._entity_cache_limit = 256
+        self._thumb_misses: "OrderedDict[Tuple[str, int, Optional[int]], float]" = (
+            OrderedDict()
+        )
+        self._thumb_miss_limit = 512
+        self._thumb_miss_ttl = 300.0
 
         self._config = self._load_effective_config()
 
@@ -479,6 +514,8 @@ class TelegramGateway:
             self._user = None
             if clear_auth:
                 self._auth = {}
+            # 缓存的 Message 持有旧 client 引用，且 file_reference 可能过期，重置连接时一律清空
+            self._clear_media_caches()
             if client is not None:
                 try:
                     await client.disconnect()
@@ -563,6 +600,9 @@ class TelegramGateway:
         self._auth = {}
         self._connection_error = None
         self._logged_out = False
+        self._clear_media_caches()
+        self._chats = None
+        self._chat_map = {}
         return {"authorized": True, "password_required": False, "user": self._user}
 
     async def send_code(self, phone: str) -> Dict[str, Any]:
@@ -638,6 +678,7 @@ class TelegramGateway:
             self._auth = {}
             self._chats = None
             self._chat_map = {}
+            self._clear_media_caches()
             if client is not None:
                 try:
                     await asyncio.wait_for(client.log_out(), timeout=8)
@@ -663,6 +704,95 @@ class TelegramGateway:
         return result
 
     # ------------------------------------------------------------------ 聊天与消息
+
+    def _clear_media_caches(self) -> None:
+        self._avatar_cache.clear()
+        self._thumb_cache.clear()
+        self._message_cache.clear()
+        self._entity_cache.clear()
+        self._thumb_misses.clear()
+
+    def _remember_entity(self, entity, fallback: str = "") -> None:
+        key = entity_cache_key(entity, fallback)
+        if not key:
+            return
+        self._entity_cache[key] = entity
+        self._entity_cache.move_to_end(key)
+        while len(self._entity_cache) > self._entity_cache_limit:
+            self._entity_cache.popitem(last=False)
+
+    def _cached_entity(self, key: str):
+        entity = self._entity_cache.get(key)
+        if entity is not None:
+            self._entity_cache.move_to_end(key)
+        return entity
+
+    def _is_thumb_miss(self, key: Tuple[str, int, Optional[int]]) -> bool:
+        timestamp = self._thumb_misses.get(key)
+        if timestamp is None:
+            return False
+        if time.monotonic() - timestamp >= self._thumb_miss_ttl:
+            self._thumb_misses.pop(key, None)
+            return False
+        self._thumb_misses.move_to_end(key)
+        return True
+
+    def _remember_thumb_miss(self, key: Tuple[str, int, Optional[int]]) -> None:
+        self._thumb_misses[key] = time.monotonic()
+        self._thumb_misses.move_to_end(key)
+        while len(self._thumb_misses) > self._thumb_miss_limit:
+            self._thumb_misses.popitem(last=False)
+
+    def _remember_message(self, chat_key: str, message) -> None:
+        message_id = getattr(message, "id", None)
+        if not isinstance(message_id, int):
+            return
+        key = (chat_key, message_id)
+        self._message_cache[key] = message
+        self._message_cache.move_to_end(key)
+        while len(self._message_cache) > self._message_cache_limit:
+            self._message_cache.popitem(last=False)
+
+    def _cached_message(self, chat_key: str, message_id: int):
+        key = (chat_key, message_id)
+        message = self._message_cache.get(key)
+        if message is not None:
+            self._message_cache.move_to_end(key)
+        return message
+
+    async def _resolve_media_entity(self, client, chat_id: str):
+        chat_ref = parse_chat_ref(str(chat_id))
+        is_int_ref = isinstance(chat_ref, int)
+        if is_int_ref:
+            cached = self._cached_entity(str(chat_ref))
+            if cached is not None:
+                return cached
+            entry = self._chat_map.get(chat_ref)
+            if entry is not None:
+                self._remember_entity(entry.entity, chat_id)
+                return entry.entity
+
+        # 解析实体同样受并发上限约束，避免直接打开聊天页时并发发起大量 get_entity 请求
+        async with self._media_semaphore:
+            if is_int_ref:
+                cached = self._cached_entity(str(chat_ref))
+                if cached is not None:
+                    return cached
+                entry = self._chat_map.get(chat_ref)
+                if entry is not None:
+                    self._remember_entity(entry.entity, chat_id)
+                    return entry.entity
+            try:
+                entity = await resolve_chat(client, chat_ref)
+            except ValueError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                if is_connection_error(exc):
+                    await self._reset_client()
+                    raise GatewayError(friendly_connection_error(exc)) from exc
+                raise GatewayError(f"获取聊天失败: {exc}") from exc
+            self._remember_entity(entity, chat_id)
+            return entity
 
     async def list_chats(
         self,
@@ -733,19 +863,22 @@ class TelegramGateway:
 
         client = await self._connected()
         chat_ref: ChatRef = parse_chat_ref(str(chat_id))
-        entry = self._chat_map.get(chat_ref) if isinstance(chat_ref, int) else None
-        if entry is not None:
-            entity = entry.entity
-        else:
-            try:
-                entity = await resolve_chat(client, chat_ref)
-            except ValueError as exc:
-                raise ValueError(str(exc)) from exc
-            except Exception as exc:  # noqa: BLE001
-                if is_connection_error(exc):
-                    await self._reset_client()
-                    raise GatewayError(friendly_connection_error(exc)) from exc
-                raise GatewayError(f"获取聊天失败: {exc}") from exc
+        entity = self._cached_entity(str(chat_ref)) if isinstance(chat_ref, int) else None
+        if entity is None:
+            entry = self._chat_map.get(chat_ref) if isinstance(chat_ref, int) else None
+            if entry is not None:
+                entity = entry.entity
+            else:
+                try:
+                    entity = await resolve_chat(client, chat_ref)
+                except ValueError as exc:
+                    raise ValueError(str(exc)) from exc
+                except Exception as exc:  # noqa: BLE001
+                    if is_connection_error(exc):
+                        await self._reset_client()
+                        raise GatewayError(friendly_connection_error(exc)) from exc
+                    raise GatewayError(f"获取聊天失败: {exc}") from exc
+        self._remember_entity(entity, chat_id)
 
         try:
             fetched = await client.get_messages(
@@ -765,6 +898,9 @@ class TelegramGateway:
         has_more = len(valid) > limit
         items = valid[:limit]
         next_offset_id = items[-1].id if (items and has_more) else None
+        chat_key = entity_cache_key(entity, chat_id)
+        for msg in items:
+            self._remember_message(chat_key, msg)
         return {
             "chat": serialize_chat_info(entity),
             "items": [serialize_message_summary(msg, entity) for msg in items],
@@ -773,6 +909,181 @@ class TelegramGateway:
             "offset_id": offset_id,
             "limit": limit,
         }
+
+    async def _fetch_message(
+        self, client, entity, chat_key: str, message_id: int
+    ):
+        try:
+            fetched = await client.get_messages(entity, ids=message_id)
+        except Exception as exc:  # noqa: BLE001
+            if is_connection_error(exc):
+                await self._reset_client()
+                raise GatewayError(friendly_connection_error(exc)) from exc
+            raise GatewayError(f"读取消息失败: {exc}") from exc
+        if isinstance(fetched, (list, tuple)):
+            message = fetched[0] if fetched else None
+        else:
+            message = fetched
+        if message is None or isinstance(message, types.MessageEmpty):
+            return None
+        self._remember_message(chat_key, message)
+        return message
+
+    async def get_chat_avatar(
+        self, chat_id: str
+    ) -> Optional[Tuple[bytes, str]]:
+        """返回聊天的头像图片字节与 MIME；没有头像或无法识别时返回 None。"""
+        client = await self._connected()
+        entity = await self._resolve_media_entity(client, chat_id)
+        photo_id = profile_photo_id(entity)
+        if photo_id is None:
+            return None
+        key = (entity_cache_key(entity, chat_id), photo_id)
+        cached = self._avatar_cache.get(key)
+        if cached is not None:
+            return cached
+        async with self._media_semaphore:
+            cached = self._avatar_cache.get(key)
+            if cached is not None:
+                return cached
+            try:
+                data = await client.download_profile_photo(
+                    entity, file=bytes, download_big=False
+                )
+            except Exception as exc:  # noqa: BLE001
+                if is_connection_error(exc):
+                    await self._reset_client()
+                    raise self._media_exception(exc) from exc
+                if isinstance(exc, errors.FloodWaitError):
+                    raise self._media_exception(exc) from exc
+                log.warning("下载聊天头像失败 %s: %s", chat_id, exc)
+                return None
+            if not data:
+                return None
+            payload = bytes(data)
+            mime = sniff_image_mime(payload)
+            if not mime:
+                return None
+            self._avatar_cache.put(key, payload, mime)
+            return payload, mime
+
+    @staticmethod
+    def _media_exception(exc: Exception) -> GatewayError:
+        if is_connection_error(exc):
+            return GatewayError(friendly_connection_error(exc))
+        if isinstance(exc, errors.FloodWaitError):
+            seconds = getattr(exc, "seconds", None)
+            detail = (
+                f"请求过于频繁，请在 {seconds} 秒后重试"
+                if seconds
+                else "请求过于频繁，请稍后重试"
+            )
+            return GatewayError(detail)
+        return GatewayError(str(exc) or exc.__class__.__name__)
+
+    async def get_message_thumbnail(
+        self, chat_id: str, message_id: int
+    ) -> Optional[Tuple[bytes, str]]:
+        """返回消息的缩略图图片字节与 MIME；没有缩略图时返回 None。"""
+        if message_id <= 0:
+            return None
+        client = await self._connected()
+        entity = await self._resolve_media_entity(client, chat_id)
+        chat_key = entity_cache_key(entity, chat_id)
+
+        message = self._cached_message(chat_key, message_id)
+        from_cache = message is not None
+        if message is None:
+            async with self._media_semaphore:
+                message = self._cached_message(chat_key, message_id)
+                from_cache = message is not None
+                if message is None:
+                    message = await self._fetch_message(
+                        client, entity, chat_key, message_id
+                    )
+                    if message is None:
+                        return None
+
+        has_thumbnail, version = thumbnail_meta(message)
+        if not has_thumbnail:
+            return None
+        key = (chat_key, message_id, version)
+        cached = self._thumb_cache.get(key)
+        if cached is not None:
+            return cached
+        if self._is_thumb_miss(key):
+            return None
+
+        async with self._media_semaphore:
+            cached = self._thumb_cache.get(key)
+            if cached is not None:
+                return cached
+            if self._is_thumb_miss(key):
+                return None
+            try:
+                data = await download_message_thumbnail(client, message)
+            except Exception as exc:  # noqa: BLE001
+                if is_connection_error(exc):
+                    await self._reset_client()
+                    raise self._media_exception(exc) from exc
+                if isinstance(exc, errors.FloodWaitError):
+                    raise self._media_exception(exc) from exc
+                if not (
+                    from_cache and isinstance(exc, _STALE_FILE_REF_ERRORS)
+                ):
+                    log.warning(
+                        "下载消息缩略图失败 %s/%s: %s",
+                        chat_id,
+                        message_id,
+                        exc,
+                    )
+                    self._remember_thumb_miss(key)
+                    return None
+                # 仅当缓存 Message 的 file_reference 过期时，重新拉取消息再试一次
+                fresh = await self._fetch_message(
+                    client, entity, chat_key, message_id
+                )
+                if fresh is None:
+                    return None
+                message = fresh
+                has_thumbnail, version = thumbnail_meta(message)
+                if not has_thumbnail:
+                    self._remember_thumb_miss(
+                        (chat_key, message_id, version)
+                    )
+                    return None
+                key = (chat_key, message_id, version)
+                cached = self._thumb_cache.get(key)
+                if cached is not None:
+                    return cached
+                if self._is_thumb_miss(key):
+                    return None
+                try:
+                    data = await download_message_thumbnail(client, message)
+                except Exception as exc2:  # noqa: BLE001
+                    if is_connection_error(exc2):
+                        await self._reset_client()
+                        raise self._media_exception(exc2) from exc2
+                    if isinstance(exc2, errors.FloodWaitError):
+                        raise self._media_exception(exc2) from exc2
+                    log.warning(
+                        "下载消息缩略图失败 %s/%s: %s",
+                        chat_id,
+                        message_id,
+                        exc2,
+                    )
+                    self._remember_thumb_miss(key)
+                    return None
+
+            if not data:
+                self._remember_thumb_miss(key)
+                return None
+            mime = sniff_image_mime(data)
+            if not mime:
+                self._remember_thumb_miss(key)
+                return None
+            self._thumb_cache.put(key, data, mime)
+            return data, mime
 
     async def download_message(
         self,
@@ -800,6 +1111,7 @@ class TelegramGateway:
                     await self._reset_client()
                     raise GatewayError(friendly_connection_error(exc)) from exc
                 raise GatewayError(str(exc)) from exc
+        self._remember_entity(entity, str(target.chat))
 
         try:
             return await self._download_fn(

@@ -18,6 +18,8 @@ from tgmsg.web.gateway import GatewayError, NotConfiguredError, TelegramGateway
 from tgmsg.web.settings import WebSettings
 
 DT = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+JPEG = b"\xff\xd8\xff\xe0" + b"0" * 64
+THUMB_JPEG = b"\xff\xd8\xff\xe1" + b"1" * 64
 
 
 class FakeAuthClient:
@@ -32,6 +34,13 @@ class FakeAuthClient:
         self.messages = []
         self.logged_out = False
         self.connect_calls = 0
+        self.avatar_bytes = JPEG
+        self.thumb_bytes = THUMB_JPEG
+        self.profile_photo_calls = []
+        self.download_file_calls = []
+        self.download_file_failures = 0
+        self.get_messages_calls = 0
+        self.get_entity_calls = 0
 
     async def connect(self):
         self.connect_calls += 1
@@ -87,9 +96,19 @@ class FakeAuthClient:
             yield dialog
 
     async def get_entity(self, ref):
-        return SimpleNamespace(id=1, title="Test Chat", username="technews")
+        self.get_entity_calls += 1
+        return types.Channel(
+            id=1234567890,
+            title="Test Chat",
+            photo=types.ChatPhotoEmpty(),
+            date=DT,
+            access_hash=99,
+            username="technews",
+            broadcast=True,
+        )
 
     async def get_messages(self, entity, limit=None, offset_id=0, ids=None):
+        self.get_messages_calls += 1
         if ids is not None:
             return [m for m in self.messages if m.id == ids]
         ordered = sorted(self.messages, key=lambda m: m.id, reverse=True)
@@ -98,6 +117,25 @@ class FakeAuthClient:
         if limit is not None:
             ordered = ordered[:limit]
         return ordered
+
+    async def download_profile_photo(self, entity, file=None, *, download_big=True):
+        self.profile_photo_calls.append((entity, file, download_big))
+        if self.avatar_bytes is None:
+            return None
+        if file is bytes:
+            return self.avatar_bytes
+        return file
+
+    async def download_file(self, input_location, file=None, **kwargs):
+        self.download_file_calls.append((input_location, file, kwargs))
+        if self.download_file_failures > 0:
+            self.download_file_failures -= 1
+            raise errors.FileReferenceExpiredError(request=None)
+        if self.thumb_bytes is None:
+            return None
+        if file is bytes:
+            return self.thumb_bytes
+        return file
 
 
 def make_settings(tmp, config=None):
@@ -509,6 +547,231 @@ class GatewayConfigTests(unittest.IsolatedAsyncioTestCase):
                 await gateway.list_messages(chat_id, limit=0)
             with self.assertRaises(ValueError):
                 await gateway.list_messages(chat_id, offset_id=-1)
+
+
+class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
+    def _make_photo_message(
+        self, message_id, photo_id=501, file_reference=b"photo-ref"
+    ):
+        photo = types.Photo(
+            id=photo_id,
+            access_hash=11,
+            file_reference=file_reference,
+            date=DT,
+            sizes=[
+                types.PhotoSize("s", 90, 90, 100),
+                types.PhotoSize("m", 320, 320, 900),
+                types.PhotoSize("x", 800, 800, 4000),
+            ],
+            dc_id=2,
+        )
+        return make_message(
+            message_id, "photo caption", media=types.MessageMediaPhoto(photo=photo)
+        )
+
+    def _make_video_message(self, message_id):
+        document = types.Document(
+            id=502,
+            access_hash=22,
+            file_reference=b"doc-ref",
+            date=DT,
+            mime_type="video/mp4",
+            size=1024 * 1024,
+            dc_id=2,
+            attributes=[
+                types.DocumentAttributeVideo(
+                    duration=12, w=1280, h=720, supports_streaming=True
+                )
+            ],
+            thumbs=[
+                types.PhotoSize("s", 90, 50, 100),
+                types.PhotoSize("m", 320, 180, 800),
+            ],
+        )
+        return make_message(
+            message_id,
+            "video caption",
+            media=types.MessageMediaDocument(document=document, video=True),
+        )
+
+    def _gateway(self, tmp):
+        settings = make_settings(tmp, {"api_id": 1, "api_hash": "hash-123456"})
+        created = []
+
+        def factory(cfg):
+            client = FakeAuthClient(cfg, authorized=True)
+            channel = types.Channel(
+                id=1234567890,
+                title="Tech News",
+                photo=types.ChatPhoto(555, 2),
+                date=DT,
+                access_hash=1,
+                username="technews",
+                broadcast=True,
+            )
+            plain = types.Channel(
+                id=2222222222,
+                title="No Avatar",
+                photo=types.ChatPhotoEmpty(),
+                date=DT,
+                access_hash=2,
+                broadcast=True,
+            )
+            client.folders[0] = [make_dialog(channel), make_dialog(plain)]
+            client.messages = [
+                self._make_photo_message(105),
+                self._make_video_message(104),
+                make_message(103, "just text"),
+            ]
+            created.append(client)
+            return client
+
+        gateway = TelegramGateway(settings, client_factory=factory)
+        return gateway, created
+
+    async def test_chat_avatar_is_lazy_and_cached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, created = self._gateway(tmp)
+            page = await gateway.list_chats(page_size=10)
+            with_photo, no_photo = page["items"]
+            self.assertTrue(with_photo["has_photo"])
+            self.assertEqual(with_photo["photo_id"], "555")
+            self.assertFalse(no_photo["has_photo"])
+            self.assertIsNone(no_photo["photo_id"])
+
+            chat_id = str(with_photo["id"])
+            avatar = await gateway.get_chat_avatar(chat_id)
+            self.assertEqual(avatar, (JPEG, "image/jpeg"))
+            self.assertEqual(len(created), 1)
+            client = created[0]
+            self.assertEqual(len(client.profile_photo_calls), 1)
+            self.assertIs(client.profile_photo_calls[0][1], bytes)
+            self.assertFalse(client.profile_photo_calls[0][2])
+
+            # 同一头像再次请求命中内存缓存
+            self.assertEqual(await gateway.get_chat_avatar(chat_id), (JPEG, "image/jpeg"))
+            self.assertEqual(len(client.profile_photo_calls), 1)
+
+            # 没有头像的聊天直接返回 None，不请求下载
+            self.assertIsNone(await gateway.get_chat_avatar(str(no_photo["id"])))
+            self.assertEqual(len(client.profile_photo_calls), 1)
+
+    async def test_message_thumbnails_use_message_cache_and_photo_or_document(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, created = self._gateway(tmp)
+            await gateway.list_chats(page_size=10)
+            chat_id = "-1001234567890"
+            messages = await gateway.list_messages(chat_id, limit=10)
+            self.assertEqual(messages["chat"]["has_photo"], True)
+            self.assertEqual(messages["chat"]["photo_id"], "555")
+            by_id = {item["id"]: item for item in messages["items"]}
+            self.assertTrue(by_id[105]["has_thumbnail"])
+            self.assertEqual(by_id[105]["thumbnail_version"], "501")
+            self.assertTrue(by_id[104]["has_thumbnail"])
+            self.assertEqual(by_id[104]["thumbnail_version"], "502")
+            self.assertFalse(by_id[103]["has_thumbnail"])
+            self.assertIsNone(by_id[103]["thumbnail_version"])
+
+            client = created[0]
+            fetch_calls = client.get_messages_calls
+            thumb = await gateway.get_message_thumbnail(chat_id, 105)
+            self.assertEqual(thumb, (THUMB_JPEG, "image/jpeg"))
+            # 缩略图直接使用列表时缓存的 Message，无需再次 get_messages
+            self.assertEqual(client.get_messages_calls, fetch_calls)
+            self.assertEqual(len(client.download_file_calls), 1)
+            location, file, kwargs = client.download_file_calls[0]
+            self.assertIsInstance(location, types.InputPhotoFileLocation)
+            self.assertEqual(location.id, 501)
+            self.assertEqual(location.thumb_size, "m")
+            self.assertIs(file, bytes)
+            self.assertNotIn("file_size", kwargs)
+
+            # 命中缩略图缓存
+            self.assertEqual(
+                await gateway.get_message_thumbnail(chat_id, 105),
+                (THUMB_JPEG, "image/jpeg"),
+            )
+            self.assertEqual(len(client.download_file_calls), 1)
+
+            # 视频消息走文档缩略图
+            thumb = await gateway.get_message_thumbnail(chat_id, 104)
+            self.assertEqual(thumb, (THUMB_JPEG, "image/jpeg"))
+            location, _, _ = client.download_file_calls[1]
+            self.assertIsInstance(location, types.InputDocumentFileLocation)
+            self.assertEqual(location.id, 502)
+            self.assertEqual(location.thumb_size, "m")
+
+            # 无缩略图的消息与非法/不存在的消息
+            self.assertIsNone(await gateway.get_message_thumbnail(chat_id, 103))
+            self.assertIsNone(await gateway.get_message_thumbnail(chat_id, 999))
+            self.assertIsNone(await gateway.get_message_thumbnail(chat_id, 0))
+            self.assertEqual(len(client.download_file_calls), 2)
+
+    async def test_message_thumbnail_fetches_message_without_list_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, created = self._gateway(tmp)
+            chat_id = "-1001234567890"
+            thumb = await gateway.get_message_thumbnail(chat_id, 104)
+            self.assertEqual(thumb, (THUMB_JPEG, "image/jpeg"))
+            # 再取同一聊天的另一条缩略图不应重复解析实体
+            thumb = await gateway.get_message_thumbnail(chat_id, 105)
+            self.assertEqual(thumb, (THUMB_JPEG, "image/jpeg"))
+            client = created[0]
+            self.assertEqual(client.get_entity_calls, 1)
+            self.assertEqual(client.get_messages_calls, 2)
+            self.assertEqual(len(client.download_file_calls), 2)
+
+    async def test_avatar_and_thumbnails_share_entity_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, created = self._gateway(tmp)
+            chat_id = "-1001234567890"
+            await gateway.get_chat_avatar(chat_id)
+            await gateway.get_message_thumbnail(chat_id, 105)
+            client = created[0]
+            self.assertEqual(client.get_entity_calls, 1)
+
+    async def test_stale_file_reference_refreshes_message_and_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, created = self._gateway(tmp)
+            chat_id = "-1001234567890"
+            await gateway.list_chats(page_size=10)
+            await gateway.list_messages(chat_id, limit=10)
+            client = created[0]
+            fetch_calls = client.get_messages_calls
+            client.download_file_failures = 1
+            updated = self._make_photo_message(
+                105, photo_id=601, file_reference=b"fresh-photo-ref"
+            )
+            client.messages = [updated, *client.messages[1:]]
+            thumb = await gateway.get_message_thumbnail(chat_id, 105)
+            self.assertEqual(thumb, (THUMB_JPEG, "image/jpeg"))
+            # 第一次下载用过期引用失败，刷新消息后第二次成功
+            self.assertEqual(client.get_messages_calls, fetch_calls + 1)
+            self.assertEqual(len(client.download_file_calls), 2)
+            # 结果按新版本缓存，再次请求不再下载
+            self.assertEqual(
+                await gateway.get_message_thumbnail(chat_id, 105),
+                (THUMB_JPEG, "image/jpeg"),
+            )
+            self.assertEqual(len(client.download_file_calls), 2)
+
+    async def test_invalid_media_downloads_fall_back_to_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, created = self._gateway(tmp)
+            await gateway.list_chats(page_size=10)
+            client = created[0]
+            client.avatar_bytes = None
+            client.thumb_bytes = b"not an image"
+            chat_id = "-1001234567890"
+            self.assertIsNone(await gateway.get_chat_avatar(chat_id))
+            await gateway.list_messages(chat_id, limit=10)
+            fetch_calls = client.get_messages_calls
+            self.assertIsNone(await gateway.get_message_thumbnail(chat_id, 105))
+            # 非图片结果不做无意义的消息重取，并进入负缓存
+            self.assertEqual(client.get_messages_calls, fetch_calls)
+            self.assertEqual(len(client.download_file_calls), 1)
+            self.assertIsNone(await gateway.get_message_thumbnail(chat_id, 105))
+            self.assertEqual(len(client.download_file_calls), 1)
 
 
 class GatewayDownloadTests(unittest.IsolatedAsyncioTestCase):

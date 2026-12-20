@@ -13,7 +13,13 @@ from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel
 
 from .. import __version__
@@ -313,6 +319,53 @@ def create_app(
             )
         except Exception as exc:  # noqa: BLE001
             raise _http_error(exc) from exc
+
+    def _image_response(data: bytes, mime: str) -> Response:
+        return Response(
+            content=data,
+            media_type=mime,
+            headers={
+                "Cache-Control": "private, max-age=3600",
+                "Content-Security-Policy": _FILE_CSP,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @app.get("/api/chats/{chat_id}/avatar")
+    async def chat_avatar(chat_id: str):
+        try:
+            avatar = await gateway.get_chat_avatar(chat_id)
+        except Exception as exc:  # noqa: BLE001
+            raise _http_error(exc) from exc
+        if avatar is None:
+            raise HTTPException(
+                status_code=404,
+                detail="该聊天没有可用头像",
+                headers={"Cache-Control": "no-store"},
+            )
+        data, mime = avatar
+        return _image_response(data, mime)
+
+    @app.get("/api/chats/{chat_id}/messages/{message_id}/thumbnail")
+    async def message_thumbnail(chat_id: str, message_id: int):
+        if message_id <= 0:
+            raise HTTPException(
+                status_code=404,
+                detail="消息不存在",
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            thumbnail = await gateway.get_message_thumbnail(chat_id, message_id)
+        except Exception as exc:  # noqa: BLE001
+            raise _http_error(exc) from exc
+        if thumbnail is None:
+            raise HTTPException(
+                status_code=404,
+                detail="该消息没有可显示的缩略图",
+                headers={"Cache-Control": "no-store"},
+            )
+        data, mime = thumbnail
+        return _image_response(data, mime)
 
     # ------------------------------------------------------------------ 下载任务
 
