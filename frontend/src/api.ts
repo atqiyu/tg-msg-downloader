@@ -4,8 +4,11 @@ import type {
   ChatListResponse,
   ConfigUpdate,
   DownloadRequest,
+  MessagesAroundResponse,
+  MessagesNewerResponse,
   MessagesResponse,
   PublicConfig,
+  ResolveLinkResponse,
   Task,
 } from "./types";
 
@@ -131,6 +134,37 @@ export const api = {
       `/api/chats/${encodeURIComponent(String(chatId))}/messages?${query.toString()}`,
     );
   },
+
+  messagesAround: (
+    chatId: string | number,
+    params: { messageId?: number | null; date?: string | null; limit?: number },
+  ) => {
+    const query = new URLSearchParams();
+    if (params.messageId != null) {
+      query.set("message_id", String(params.messageId));
+    }
+    if (params.date) query.set("date", params.date);
+    query.set("limit", String(params.limit ?? 20));
+    return request<MessagesAroundResponse>(
+      `/api/chats/${encodeURIComponent(String(chatId))}/messages/around?${query.toString()}`,
+    );
+  },
+
+  messagesNewer: (chatId: string | number, afterId: number, limit = 20) => {
+    const query = new URLSearchParams({
+      after_id: String(afterId),
+      limit: String(limit),
+    });
+    return request<MessagesNewerResponse>(
+      `/api/chats/${encodeURIComponent(String(chatId))}/messages/newer?${query.toString()}`,
+    );
+  },
+
+  resolveLink: (target: string) =>
+    request<ResolveLinkResponse>("/api/resolve-link", {
+      method: "POST",
+      body: jsonBody({ target }),
+    }),
 
   createDownload: (payload: DownloadRequest) =>
     request<Task>("/api/downloads", {

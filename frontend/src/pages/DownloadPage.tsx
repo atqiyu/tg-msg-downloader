@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ClipboardPaste,
   Download,
+  ExternalLink,
   FileText,
   Film,
   FolderOpen,
@@ -18,6 +19,7 @@ import {
   Sparkles,
   Zap,
 } from "lucide-react";
+import { api } from "../api";
 import { useApp } from "../AppContext";
 import type { DownloadRequest } from "../types";
 import { TaskCard } from "../components/TaskCard";
@@ -32,11 +34,12 @@ export function DownloadPage() {
   const [chat, setChat] = useState("");
   const [messageId, setMessageId] = useState("");
   const [quality, setQuality] = useState("");
-  const [album, setAlbum] = useState(false);
+  const [album, setAlbum] = useState(true);
   const [comments, setComments] = useState(false);
   const [noMedia, setNoMedia] = useState(false);
   const [commentsLimit, setCommentsLimit] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [openingLink, setOpeningLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const activeTasks = tasks.filter(
@@ -52,6 +55,27 @@ export function DownloadPage() {
       if (text) setTarget(text.trim());
     } catch {
       setError("无法读取剪贴板，请手动粘贴消息链接");
+    }
+  };
+
+  const openLinkInChat = async () => {
+    const raw = target.trim();
+    setError(null);
+    if (!raw) {
+      setError("请输入 Telegram 消息链接，例如 https://t.me/channel_name/123");
+      return;
+    }
+    setOpeningLink(true);
+    try {
+      const resolved = await api.resolveLink(raw);
+      navigate(
+        `/chats/${encodeURIComponent(String(resolved.chat.id))}?message_id=${resolved.message_id}`,
+        { state: { chat: resolved.chat } },
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "无法打开该消息链接");
+    } finally {
+      setOpeningLink(false);
     }
   };
 
@@ -134,7 +158,8 @@ export function DownloadPage() {
           </div>
           <h2>想保存哪一条消息？</h2>
           <p>
-            支持公开频道、私有频道、群组和私聊。视频可选择画质，也可以同时保存相册与评论。
+            支持公开频道、私有频道、群组和私聊。目标消息属于媒体组相册时会自动下载整组内容，
+            视频可选择画质，也可以同时导出评论。
           </p>
         </div>
 
@@ -244,9 +269,10 @@ export function DownloadPage() {
                 className={`chip-toggle ${album ? "active" : ""}`}
                 onClick={() => setAlbum((value) => !value)}
                 aria-pressed={album}
+                title="消息属于媒体组（相册）时自动下载整组；关闭后只下载链接/ID 对应的单条消息"
               >
                 <Images size={15} />
-                下载相册
+                自动下载相册
               </button>
               <button
                 type="button"
@@ -299,10 +325,36 @@ export function DownloadPage() {
                 ? `${status.config.connections} 条连接并行下载 · cryptg 加速`
                 : "Telethon 单连接下载 · cryptg 加速"}
             </div>
-            <button type="submit" className="btn btn-primary btn-lg" disabled={submitting}>
-              {submitting ? <Loader2 size={18} className="spin" /> : <Download size={18} />}
-              {submitting ? "正在创建任务…" : "开始下载"}
-            </button>
+            <div className="form-submit-actions">
+              {mode === "link" && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-lg"
+                  onClick={() => void openLinkInChat()}
+                  disabled={openingLink || submitting || !target.trim()}
+                  title="打开对应聊天并定位到这条消息，可上下滚动浏览前后消息"
+                >
+                  {openingLink ? (
+                    <Loader2 size={18} className="spin" />
+                  ) : (
+                    <ExternalLink size={18} />
+                  )}
+                  {openingLink ? "正在打开…" : "打开消息位置"}
+                </button>
+              )}
+              <button
+                type="submit"
+                className="btn btn-primary btn-lg"
+                disabled={submitting || openingLink}
+              >
+                {submitting ? (
+                  <Loader2 size={18} className="spin" />
+                ) : (
+                  <Download size={18} />
+                )}
+                {submitting ? "正在创建任务…" : "开始下载"}
+              </button>
+            </div>
           </div>
         </form>
       </section>
@@ -384,7 +436,7 @@ export function DownloadPage() {
                 </div>
                 <div className="feature-card-title">相册与评论</div>
                 <div className="feature-card-text">
-                  自动识别媒体组，一次保存同组全部内容、频道评论和可读文本。
+                  下载链接或消息 ID 时自动识别媒体组并保存同组全部内容，也可导出频道评论和可读文本。
                 </div>
                 <span className="feature-card-link muted">
                   <CheckCircle2 size={14} />

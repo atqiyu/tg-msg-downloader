@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertCircle,
@@ -7,6 +7,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Hash,
+  Link2,
   Loader2,
   Megaphone,
   MessageCircle,
@@ -63,6 +64,9 @@ export function ChatsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [linkInput, setLinkInput] = useState("");
+  const [linkError, setLinkError] = useState<string | null>(null);
+  const [openingLink, setOpeningLink] = useState(false);
   const forceRefreshRef = useRef(false);
   const requestSeq = useRef(0);
 
@@ -113,6 +117,29 @@ export function ChatsPage() {
     setPage(1);
   };
 
+  const handleOpenLink = async (event: FormEvent) => {
+    event.preventDefault();
+    if (openingLink) return;
+    const raw = linkInput.trim();
+    setLinkError(null);
+    if (!raw) {
+      setLinkError("请输入 Telegram 消息链接");
+      return;
+    }
+    setOpeningLink(true);
+    try {
+      const resolved = await api.resolveLink(raw);
+      navigate(
+        `/chats/${encodeURIComponent(String(resolved.chat.id))}?message_id=${resolved.message_id}`,
+        { state: { chat: resolved.chat } },
+      );
+    } catch (err) {
+      setLinkError(err instanceof Error ? err.message : "无法打开该消息链接");
+    } finally {
+      setOpeningLink(false);
+    }
+  };
+
   const items: ChatItem[] = data?.items ?? [];
   const total = data?.total ?? 0;
   const pages = data?.pages ?? 0;
@@ -125,7 +152,10 @@ export function ChatsPage() {
         <div>
           <div className="page-kicker">CHATS</div>
           <h1>聊天与频道</h1>
-          <p>浏览当前账号的全部频道、群组和私聊，按关键词或类型筛选，进入后可按消息 ID 下载。</p>
+          <p>
+            浏览当前账号的全部频道、群组和私聊，按关键词或类型筛选；也可以直接粘贴消息链接，
+            打开对应聊天并定位到目标消息。
+          </p>
         </div>
         <div className="header-actions">
           <button
@@ -139,6 +169,53 @@ export function ChatsPage() {
           </button>
         </div>
       </header>
+
+      <form className="link-open-panel" onSubmit={(event) => void handleOpenLink(event)}>
+        <div className="link-open-head">
+          <span className="link-open-icon">
+            <Link2 size={17} />
+          </span>
+          <div>
+            <div className="link-open-title">打开消息链接</div>
+            <div className="link-open-desc">
+              粘贴消息链接直接进入对应群组/频道/聊天，并定位到这条消息，可上下滚动加载前后消息。
+            </div>
+          </div>
+        </div>
+        <div className="link-open-row">
+          <div className="input-with-icon link-open-input">
+            <Link2 size={16} />
+            <input
+              className="input input-sm"
+              value={linkInput}
+              onChange={(event) => setLinkInput(event.target.value)}
+              placeholder="https://t.me/channel_name/123 或 https://t.me/c/1234567890/123"
+              spellCheck={false}
+              autoComplete="off"
+              aria-label="消息链接"
+              disabled={openingLink}
+            />
+          </div>
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm"
+            disabled={openingLink || !linkInput.trim()}
+          >
+            {openingLink ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <ArrowRight size={14} />
+            )}
+            打开并定位
+          </button>
+        </div>
+        {linkError && (
+          <div className="jump-feedback jump-feedback-error" role="alert">
+            <AlertCircle size={14} />
+            {linkError}
+          </div>
+        )}
+      </form>
 
       <section className="filter-panel">
         <div className="search-box">

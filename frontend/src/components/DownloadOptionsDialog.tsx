@@ -31,7 +31,7 @@ export function DownloadOptionsDialog({
   chatId,
   chatTitle,
   message,
-  defaultAlbum = false,
+  defaultAlbum = true,
   albumSize,
 }: DownloadOptionsDialogProps) {
   const { submitDownload, status } = useApp();
@@ -49,7 +49,7 @@ export function DownloadOptionsDialog({
   useEffect(() => {
     if (!open) return;
     setQuality("");
-    setAlbum(Boolean(defaultAlbum && hasAlbum));
+    setAlbum(Boolean(hasAlbum && defaultAlbum));
     setComments(false);
     setNoMedia(false);
     setCommentsLimit("");
@@ -174,9 +174,11 @@ export function DownloadOptionsDialog({
               <Images size={17} />
             </span>
             <span className="toggle-text">
-              <span className="toggle-title">下载同组相册</span>
+              <span className="toggle-title">下载同组相册（默认开启）</span>
               <span className="toggle-desc">
-                {hasAlbum ? "一并下载同一媒体组（grouped_id）中的全部消息" : "该消息不属于媒体组相册"}
+                {hasAlbum
+                  ? "自动一并下载同一媒体组（grouped_id）中的全部消息；取消勾选则只下载当前消息"
+                  : "该消息不属于媒体组相册"}
               </span>
             </span>
           </label>
@@ -231,7 +233,11 @@ export function DownloadOptionsDialog({
             </span>
             <span className="toggle-text">
               <span className="toggle-title">仅保存文本与元数据</span>
-              <span className="toggle-desc">不下载媒体文件，只生成 message.json / message.txt</span>
+              <span className="toggle-desc">
+                {hasAlbum && album
+                  ? "不下载媒体文件，只生成同组消息的 message.json / message.txt / album.json / album.txt"
+                  : "不下载媒体文件，只生成 message.json / message.txt"}
+              </span>
             </span>
           </label>
         </div>

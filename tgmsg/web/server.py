@@ -9,10 +9,75 @@ import socket
 import sys
 import threading
 import webbrowser
+from pathlib import Path
 from typing import Optional
 
 from .app import create_app
 from .settings import build_settings
+
+
+class InstanceLock:
+    """数据目录级单实例锁，避免多个 WebUI 进程共用同一个 SQLite session 文件。"""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self._handle = None
+
+    def acquire(self) -> None:
+        if self._handle is not None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(self.path, "a+b")
+        try:
+            handle.seek(0)
+            if not handle.read(1):
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            handle.close()
+            raise OSError(
+                f"已经有一个 tgmsg-web 实例正在运行并使用数据目录 {self.path.parent}。"
+                "请先关闭已运行的实例；多个 WebUI 同时使用同一个 session 文件会互相锁住数据库。"
+            ) from exc
+        self._handle = handle
+
+    def release(self) -> None:
+        handle = self._handle
+        self._handle = None
+        if handle is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+    def __enter__(self) -> "InstanceLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
 
 
 def _port_available(host: str, port: int) -> bool:
@@ -75,14 +140,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> None:
     args = build_parser().parse_args(argv)
-    port = choose_port(args.host, args.port, strict=args.strict_port)
-    settings = build_settings(
-        data_dir=args.data_dir,
-        config=args.config,
-        host=args.host,
-        port=port,
-        open_browser=not args.no_browser,
-    )
     logging.basicConfig(
         level=getattr(logging, args.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -91,46 +148,66 @@ def main(argv: Optional[list[str]] = None) -> None:
     logging.getLogger("telethon").setLevel(
         logging.INFO if args.log_level == "debug" else logging.WARNING
     )
-    settings.ensure_data_dir()
-    app = create_app(settings)
-
-    display_host = args.host
-    if display_host in ("0.0.0.0", "::", ""):
-        display_host = "127.0.0.1"
-    url = f"http://{display_host}:{port}"
-
-    print("", flush=True)
-    print("  tg-msg-downloader WebUI", flush=True)
-    print(f"  访问地址:   {url}", flush=True)
-    print(f"  数据目录:   {settings.data_dir}", flush=True)
-    print(f"  配置文件:   {settings.config_path}", flush=True)
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
-        print("  ⚠ 当前监听的不是本机回环地址，请勿在不可信网络中暴露该服务。", flush=True)
-    print("  按 Ctrl+C 或关闭此窗口即可停止服务。", flush=True)
-    print("", flush=True)
-
-    should_open = (
-        settings.open_browser
-        and not args.no_browser
-        and not os.getenv("TGMSG_NO_BROWSER")
-    )
-    if should_open:
-        timer = threading.Timer(0.8, lambda: webbrowser.open(url))
-        timer.daemon = True
-        timer.start()
-
-    import uvicorn
-
-    uvicorn.run(
-        app,
+    settings = build_settings(
+        data_dir=args.data_dir,
+        config=args.config,
         host=args.host,
-        port=port,
-        log_level=args.log_level,
-        access_log=False,
-        loop="asyncio",
-        http="h11",
-        ws="none",
+        port=args.port,
+        open_browser=not args.no_browser,
     )
+    settings.ensure_data_dir()
+    lock = InstanceLock(settings.data_dir / ".tgmsg-web.lock")
+    try:
+        lock.acquire()
+    except OSError as exc:
+        logging.getLogger("tgmsg.web.server").error("%s", exc)
+        print(f"错误: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from exc
+
+    try:
+        port = choose_port(args.host, args.port, strict=args.strict_port)
+        settings.port = port
+        app = create_app(settings)
+
+        display_host = args.host
+        if display_host in ("0.0.0.0", "::", ""):
+            display_host = "127.0.0.1"
+        url = f"http://{display_host}:{port}"
+
+        print("", flush=True)
+        print("  tg-msg-downloader WebUI", flush=True)
+        print(f"  访问地址:   {url}", flush=True)
+        print(f"  数据目录:   {settings.data_dir}", flush=True)
+        print(f"  配置文件:   {settings.config_path}", flush=True)
+        if args.host not in ("127.0.0.1", "localhost", "::1"):
+            print("  ⚠ 当前监听的不是本机回环地址，请勿在不可信网络中暴露该服务。", flush=True)
+        print("  按 Ctrl+C 或关闭此窗口即可停止服务。", flush=True)
+        print("", flush=True)
+
+        should_open = (
+            settings.open_browser
+            and not args.no_browser
+            and not os.getenv("TGMSG_NO_BROWSER")
+        )
+        if should_open:
+            timer = threading.Timer(0.8, lambda: webbrowser.open(url))
+            timer.daemon = True
+            timer.start()
+
+        import uvicorn
+
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=port,
+            log_level=args.log_level,
+            access_log=False,
+            loop="asyncio",
+            http="h11",
+            ws="none",
+        )
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

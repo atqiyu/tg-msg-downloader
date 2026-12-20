@@ -1,11 +1,22 @@
-import { useEffect, useRef, useState } from "react";
-import { useLocation, useNavigate, useParams } from "react-router-dom";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import {
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
 import {
   AlertCircle,
   Archive,
+  ArrowDownToLine,
   ArrowLeft,
-  ChevronLeft,
-  ChevronRight,
   CircleDot,
   Contact,
   Download,
@@ -16,7 +27,9 @@ import {
   Gamepad2,
   Image as ImageIcon,
   Images,
+  Info,
   Link2,
+  Loader2,
   MapPin,
   MessageCircle,
   MessageSquareText,
@@ -25,10 +38,15 @@ import {
   PlayCircle,
   RefreshCw,
   Reply,
+  Search,
   Smile,
 } from "lucide-react";
 import { api } from "../api";
-import type { ChatInfo, ChatItem, MessageItem, MessagesResponse } from "../types";
+import type {
+  ChatInfo,
+  MessageItem,
+  MessagesResponse,
+} from "../types";
 import { formatRelative, formatShortDate, formatTime } from "../format";
 import { ChatTypeIcon } from "./ChatsPage";
 import { ChatAvatar } from "../components/ChatAvatar";
@@ -71,8 +89,18 @@ function MediaKindIcon({ type, size = 12 }: { type: string; size?: number }) {
   }
 }
 
+type InitialChatInfo = ChatInfo & {
+  archived?: boolean;
+  date?: string | null;
+};
+
 interface LocationState {
-  chat?: ChatItem;
+  chat?: InitialChatInfo;
+}
+
+interface AnchorQuery {
+  messageId?: number;
+  date?: string;
 }
 
 interface SelectOptions {
@@ -82,17 +110,108 @@ interface SelectOptions {
 
 type SelectMessage = (message: MessageItem, options?: SelectOptions) => void;
 
+function mergeMessages(...lists: MessageItem[][]): MessageItem[] {
+  const byId = new Map<number, MessageItem>();
+  for (const list of lists) {
+    for (const item of list) {
+      byId.set(item.id, item);
+    }
+  }
+  return Array.from(byId.values()).sort((left, right) => right.id - left.id);
+}
+
+function looksLikeMessageLink(raw: string): boolean {
+  const text = raw.trim().toLowerCase();
+  if (!text) return false;
+  if (
+    text.startsWith("http://") ||
+    text.startsWith("https://") ||
+    text.startsWith("tg://")
+  ) {
+    return true;
+  }
+  return (
+    text.startsWith("t.me/") ||
+    text.startsWith("telegram.me/") ||
+    text.includes("t.me/") ||
+    text.includes("telegram.me/")
+  );
+}
+
+function parseDateInput(raw: string): Date | null {
+  const text = raw.trim();
+  const match = text.match(
+    /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/,
+  );
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = match[4] ? Number(match[4]) : 0;
+    const minute = match[5] ? Number(match[5]) : 0;
+    const second = match[6] ? Number(match[6]) : 0;
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      hour > 23 ||
+      minute > 59 ||
+      second > 59
+    ) {
+      return null;
+    }
+    const parsed = new Date(year, month - 1, day, hour, minute, second, 0);
+    if (
+      parsed.getFullYear() !== year ||
+      parsed.getMonth() !== month - 1 ||
+      parsed.getDate() !== day
+    ) {
+      return null;
+    }
+    return parsed;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T/.test(text)) {
+    const parsed = new Date(text);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+  return null;
+}
+
+function updateUrlForAnchor(chatId: string, query: AnchorQuery | null): void {
+  if (typeof window === "undefined") return;
+  const base = `/chats/${encodeURIComponent(chatId)}`;
+  if (!query) {
+    window.history.replaceState(null, "", base);
+    return;
+  }
+  const params = new URLSearchParams();
+  if (query.messageId != null) {
+    params.set("message_id", String(query.messageId));
+  }
+  if (query.date) {
+    params.set("date", query.date);
+  }
+  const search = params.toString();
+  window.history.replaceState(null, "", search ? `${base}?${search}` : base);
+}
+
 function MessageCard({
   message,
   chatId,
+  focused,
   onSelect,
 }: {
   message: MessageItem;
   chatId: string | number;
+  focused?: boolean;
   onSelect: SelectMessage;
 }) {
   return (
-    <article className="message-card">
+    <article
+      className={`message-card ${focused ? "is-focused" : ""}`}
+      data-message-ids={String(message.id)}
+    >
       <div className="message-date-col">
         <div className="msg-date">{formatShortDate(message.date)}</div>
         <div className="msg-time">{formatTime(message.date)}</div>
@@ -174,10 +293,12 @@ function MessageCard({
 function AlbumCard({
   group,
   chatId,
+  focused,
   onSelect,
 }: {
   group: MessageGroup;
   chatId: string | number;
+  focused?: boolean;
   onSelect: SelectMessage;
 }) {
   const messages = albumItems(group.messages);
@@ -210,7 +331,10 @@ function AlbumCard({
   const idLabel = minId === maxId ? `#${minId}` : `#${minId}–#${maxId}`;
 
   return (
-    <article className="message-card message-album-card">
+    <article
+      className={`message-card message-album-card ${focused ? "is-focused" : ""}`}
+      data-message-ids={messages.map((message) => message.id).join(" ")}
+    >
       <div className="message-date-col">
         <div className="msg-date">{formatShortDate(newest.date)}</div>
         <div className="msg-time">{formatTime(newest.date)}</div>
@@ -238,7 +362,10 @@ function AlbumCard({
                 chatId={chatId}
                 message={message}
                 onClick={() =>
-                  onSelect(message, { albumSize: messages.length })
+                  onSelect(message, {
+                    albumByDefault: true,
+                    albumSize: messages.length,
+                  })
                 }
               />
             ) : (
@@ -249,7 +376,10 @@ function AlbumCard({
                 title="打开下载选项"
                 aria-label={`下载消息 ${message.id} 的${message.media_label}`}
                 onClick={() =>
-                  onSelect(message, { albumSize: messages.length })
+                  onSelect(message, {
+                    albumByDefault: true,
+                    albumSize: messages.length,
+                  })
                 }
               >
                 <div className="message-thumb-fallback">
@@ -304,97 +434,462 @@ function AlbumCard({
 function ChatMessagesView({
   chatId,
   initialChat,
+  initialMessageId,
+  initialDate,
 }: {
   chatId: string;
-  initialChat: ChatItem | null;
+  initialChat: InitialChatInfo | null;
+  initialMessageId: number | null;
+  initialDate: string | null;
 }) {
   const navigate = useNavigate();
-  const [cursors, setCursors] = useState<number[]>([0]);
-  const [cursorIndex, setCursorIndex] = useState(0);
   const [limit, setLimit] = useState(20);
-  const [data, setData] = useState<MessagesResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [items, setItems] = useState<MessageItem[]>([]);
+  const [chatInfo, setChatInfo] = useState<ChatInfo | null>(initialChat);
+  const [loadingInitial, setLoadingInitial] = useState(true);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const [loadingNewer, setLoadingNewer] = useState(false);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [hasNewer, setHasNewer] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [focusedId, setFocusedId] = useState<number | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [jumpInput, setJumpInput] = useState("");
+  const [jumpError, setJumpError] = useState<string | null>(null);
+  const [jumping, setJumping] = useState(false);
   const [selected, setSelected] = useState<{
     message: MessageItem;
     albumByDefault: boolean;
     albumSize?: number;
   } | null>(null);
-  const [refreshTick, setRefreshTick] = useState(0);
-  const requestSeq = useRef(0);
-  const listTopRef = useRef<HTMLDivElement | null>(null);
 
-  const offsetId = cursors[cursorIndex] ?? 0;
+  const requestSeq = useRef(0);
+  const generationRef = useRef(0);
+  const limitRef = useRef(20);
+  const itemsRef = useRef<MessageItem[]>([]);
+  const loadingInitialRef = useRef(true);
+  const loadingOlderRef = useRef(false);
+  const loadingNewerRef = useRef(false);
+  const hasOlderRef = useRef(false);
+  const hasNewerRef = useRef(false);
+  const anchorRef = useRef<AnchorQuery | null>(null);
+  const pendingScrollModeRef = useRef<"bottom" | "focus" | null>(null);
+  const pendingFocusIdRef = useRef<number | null>(null);
+  const preserveScrollRef = useRef<{
+    prevHeight: number;
+    prevY: number;
+  } | null>(null);
+  const suppressAutoLoadUntilRef = useRef(0);
+  const suppressTimerRef = useRef<number | null>(null);
+  const autoLoadCheckRef = useRef<() => void>(() => {});
+  const topSentinelRef = useRef<HTMLDivElement | null>(null);
+  const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  const applyItems = useCallback((next: MessageItem[]) => {
+    itemsRef.current = next;
+    setItems(next);
+  }, []);
+
+  const loadLatest = useCallback(async () => {
+    const seq = ++requestSeq.current;
+    generationRef.current += 1;
+    const batch = limitRef.current;
+    loadingInitialRef.current = true;
+    loadingOlderRef.current = false;
+    loadingNewerRef.current = false;
+    setLoadingInitial(true);
+    setLoadingOlder(false);
+    setLoadingNewer(false);
+    setError(null);
+    setNotice(null);
+    setJumpError(null);
+    setFocusedId(null);
+    hasOlderRef.current = false;
+    setHasOlder(false);
+    hasNewerRef.current = false;
+    setHasNewer(false);
+    anchorRef.current = null;
+    applyItems([]);
+    updateUrlForAnchor(chatId, null);
+    try {
+      const response: MessagesResponse = await api.messages(chatId, 0, batch);
+      if (seq !== requestSeq.current) return;
+      setChatInfo(response.chat);
+      if (response.items.length > 0) {
+        pendingScrollModeRef.current = "bottom";
+      }
+      applyItems(response.items);
+      const older = Boolean(response.has_more);
+      hasOlderRef.current = older;
+      setHasOlder(older);
+    } catch (err) {
+      if (seq !== requestSeq.current) return;
+      setError(err instanceof Error ? err.message : "读取消息失败");
+    } finally {
+      if (seq === requestSeq.current) {
+        loadingInitialRef.current = false;
+        setLoadingInitial(false);
+      }
+    }
+  }, [applyItems, chatId]);
+
+  const loadAround = useCallback(
+    async (query: AnchorQuery): Promise<boolean> => {
+      const seq = ++requestSeq.current;
+      generationRef.current += 1;
+      const batch = limitRef.current;
+      loadingInitialRef.current = true;
+      loadingOlderRef.current = false;
+      loadingNewerRef.current = false;
+      setLoadingInitial(true);
+      setLoadingOlder(false);
+      setLoadingNewer(false);
+      setError(null);
+      setNotice(null);
+      setJumpError(null);
+      setFocusedId(null);
+      hasOlderRef.current = false;
+      setHasOlder(false);
+      hasNewerRef.current = false;
+      setHasNewer(false);
+      anchorRef.current = query;
+      applyItems([]);
+      updateUrlForAnchor(chatId, query);
+      try {
+        const response = await api.messagesAround(chatId, {
+          messageId: query.messageId ?? null,
+          date: query.date ?? null,
+          limit: batch,
+        });
+        if (seq !== requestSeq.current) return false;
+        setChatInfo(response.chat);
+        const anchor = response.anchor_id;
+        hasNewerRef.current = response.has_newer;
+        setHasNewer(response.has_newer);
+        hasOlderRef.current = response.has_older;
+        setHasOlder(response.has_older);
+        setFocusedId(anchor);
+        pendingFocusIdRef.current = anchor;
+        pendingScrollModeRef.current = anchor != null ? "focus" : null;
+        suppressAutoLoadUntilRef.current = performance.now() + 700;
+        applyItems(response.items);
+
+        let message: string | null = null;
+        if (query.date) {
+          message = anchor
+            ? `已按日期「${query.date}」定位到消息 #${anchor} 附近`
+            : `日期「${query.date}」附近没有可显示的消息`;
+        } else if (query.messageId != null) {
+          if (anchor == null) {
+            message = `未找到消息 #${query.messageId}`;
+          } else if (!response.anchor_found) {
+            message = `未找到消息 #${query.messageId}，已定位到附近消息 #${anchor}`;
+          } else {
+            message = `已定位到消息 #${query.messageId}`;
+          }
+        }
+        setNotice(message);
+        return true;
+      } catch (err) {
+        if (seq !== requestSeq.current) return false;
+        setError(err instanceof Error ? err.message : "跳转失败");
+        return false;
+      } finally {
+        if (seq === requestSeq.current) {
+          loadingInitialRef.current = false;
+          setLoadingInitial(false);
+        }
+      }
+    },
+    [applyItems, chatId],
+  );
+
+  const loadOlder = useCallback(async () => {
+    if (loadingInitialRef.current || loadingOlderRef.current || !hasOlderRef.current) {
+      return;
+    }
+    const current = itemsRef.current;
+    if (current.length === 0) return;
+    const oldestId = current[current.length - 1].id;
+    const generation = generationRef.current;
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    const prevHeight = document.documentElement.scrollHeight;
+    const prevY = window.scrollY;
+    try {
+      const response = await api.messages(chatId, oldestId, limitRef.current);
+      if (generation !== generationRef.current) return;
+      if (response.items.length > 0) {
+        preserveScrollRef.current = { prevHeight, prevY };
+        applyItems(mergeMessages(itemsRef.current, response.items));
+      }
+      hasOlderRef.current = response.has_more;
+      setHasOlder(response.has_more);
+      setChatInfo((previous) => previous ?? response.chat);
+    } catch (err) {
+      if (generation === generationRef.current) {
+        setError(err instanceof Error ? err.message : "加载更早消息失败");
+      }
+    } finally {
+      if (generation === generationRef.current) {
+        loadingOlderRef.current = false;
+        setLoadingOlder(false);
+      }
+    }
+  }, [applyItems, chatId]);
+
+  const loadNewer = useCallback(async () => {
+    if (loadingInitialRef.current || loadingNewerRef.current || !hasNewerRef.current) {
+      return;
+    }
+    const current = itemsRef.current;
+    if (current.length === 0) return;
+    const newestId = current[0].id;
+    const generation = generationRef.current;
+    loadingNewerRef.current = true;
+    setLoadingNewer(true);
+    try {
+      const response = await api.messagesNewer(
+        chatId,
+        newestId,
+        limitRef.current,
+      );
+      if (generation !== generationRef.current) return;
+      if (response.items.length > 0) {
+        applyItems(mergeMessages(response.items, itemsRef.current));
+      }
+      hasNewerRef.current = response.has_newer;
+      setHasNewer(response.has_newer);
+      setChatInfo((previous) => previous ?? response.chat);
+    } catch (err) {
+      if (generation === generationRef.current) {
+        setError(err instanceof Error ? err.message : "加载更新消息失败");
+      }
+    } finally {
+      if (generation === generationRef.current) {
+        loadingNewerRef.current = false;
+        setLoadingNewer(false);
+      }
+    }
+  }, [applyItems, chatId]);
+
+  const autoLoadCheck = useCallback(() => {
+    if (loadingInitialRef.current) return;
+    const now = performance.now();
+    if (now < suppressAutoLoadUntilRef.current) {
+      if (suppressTimerRef.current === null) {
+        suppressTimerRef.current = window.setTimeout(() => {
+          suppressTimerRef.current = null;
+          autoLoadCheckRef.current();
+        }, Math.max(50, suppressAutoLoadUntilRef.current - now + 30));
+      }
+      return;
+    }
+    const top = topSentinelRef.current;
+    if (top && hasOlderRef.current && !loadingOlderRef.current) {
+      const rect = top.getBoundingClientRect();
+      if (
+        rect.bottom > 0 &&
+        rect.top >= -240 &&
+        rect.top <= window.innerHeight * 0.75
+      ) {
+        void loadOlder();
+        return;
+      }
+    }
+    const bottom = bottomSentinelRef.current;
+    if (bottom && hasNewerRef.current && !loadingNewerRef.current) {
+      const rect = bottom.getBoundingClientRect();
+      if (
+        rect.top <= window.innerHeight + 480 &&
+        rect.bottom >= -200
+      ) {
+        void loadNewer();
+      }
+    }
+  }, [loadNewer, loadOlder]);
 
   useEffect(() => {
-    const seq = ++requestSeq.current;
-    setLoading(true);
-    setError(null);
-    api
-      .messages(chatId, offsetId, limit)
-      .then((response) => {
-        if (seq !== requestSeq.current) return;
-        setData(response);
-      })
-      .catch((err) => {
-        if (seq !== requestSeq.current) return;
-        setError(err instanceof Error ? err.message : "读取消息失败");
-      })
-      .finally(() => {
-        if (seq === requestSeq.current) setLoading(false);
+    autoLoadCheckRef.current = autoLoadCheck;
+  }, [autoLoadCheck]);
+
+  useEffect(() => {
+    if (initialMessageId != null) {
+      void loadAround({ messageId: initialMessageId });
+    } else if (initialDate) {
+      void loadAround({ date: initialDate });
+    } else {
+      void loadLatest();
+    }
+    return () => {
+      requestSeq.current += 1;
+      generationRef.current += 1;
+    };
+    // 聊天切换时由父组件 key 重新挂载，这里只需按 chatId 初始化一次
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chatId]);
+
+  useEffect(() => {
+    if (loadingInitial) return;
+    const timer = window.setTimeout(() => autoLoadCheck(), 180);
+    return () => window.clearTimeout(timer);
+  }, [items, hasOlder, hasNewer, loadingInitial, autoLoadCheck]);
+
+  useEffect(() => {
+    const onScroll = () => autoLoadCheck();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll);
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+      if (suppressTimerRef.current !== null) {
+        window.clearTimeout(suppressTimerRef.current);
+        suppressTimerRef.current = null;
+      }
+    };
+  }, [autoLoadCheck]);
+
+  useLayoutEffect(() => {
+    const pendingScroll = preserveScrollRef.current;
+    if (pendingScroll) {
+      preserveScrollRef.current = null;
+      const delta =
+        document.documentElement.scrollHeight - pendingScroll.prevHeight;
+      if (delta !== 0) {
+        window.scrollTo({
+          top: Math.max(0, pendingScroll.prevY + delta),
+          behavior: "auto",
+        });
+      }
+      return;
+    }
+    const mode = pendingScrollModeRef.current;
+    if (!mode) return;
+    pendingScrollModeRef.current = null;
+    if (mode === "bottom") {
+      window.scrollTo({
+        top: document.documentElement.scrollHeight,
+        behavior: "auto",
       });
-  }, [chatId, offsetId, limit, refreshTick]);
-
-  const scrollToListTop = () => {
-    window.setTimeout(() => {
-      listTopRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-    }, 60);
-  };
-
-  const goNext = () => {
-    if (!data?.has_more || data.next_offset_id === null) return;
-    const nextOffset = data.next_offset_id;
-    setCursors((prev) => [...prev.slice(0, cursorIndex + 1), nextOffset]);
-    setCursorIndex((index) => index + 1);
-    scrollToListTop();
-  };
-
-  const goPrev = () => {
-    if (cursorIndex <= 0) return;
-    setCursorIndex((index) => index - 1);
-    scrollToListTop();
-  };
-
-  const resetToFirstPage = () => {
-    setCursors([0]);
-    setCursorIndex(0);
-    setRefreshTick((value) => value + 1);
-    scrollToListTop();
-  };
-
-  const chatInfo: ChatInfo | null =
-    data?.chat ??
-    (initialChat
-      ? {
-          id: initialChat.id,
-          title: initialChat.title,
-          chat_type: initialChat.chat_type,
-          chat_type_label: initialChat.chat_type_label,
-          username: initialChat.username,
-          has_photo: initialChat.has_photo,
-          photo_id: initialChat.photo_id,
+    } else if (mode === "focus") {
+      const target = pendingFocusIdRef.current;
+      pendingFocusIdRef.current = null;
+      if (target != null) {
+        const element = document.querySelector<HTMLElement>(
+          `[data-message-ids~="${target}"]`,
+        );
+        if (element) {
+          const rect = element.getBoundingClientRect();
+          if (rect.height > window.innerHeight - 100) {
+            // 相册卡片可能比视口还高，优先让卡片顶部和标题可见
+            window.scrollTo({
+              top: Math.max(0, window.scrollY + rect.top - 20),
+              behavior: "auto",
+            });
+          } else {
+            element.scrollIntoView({ behavior: "auto", block: "center" });
+          }
         }
-      : null);
+      }
+    }
+  }, [items]);
 
-  const items = data?.items ?? [];
-  const groups = groupMessages(items);
-  const albumCount = groups.filter((group) => group.messages.length > 1).length;
-  const chatTitle = chatInfo?.title || `聊天 ${chatId}`;
+  const reloadCurrent = useCallback(() => {
+    if (loadingInitialRef.current) return;
+    const anchor = anchorRef.current;
+    if (anchor && (anchor.messageId != null || anchor.date)) {
+      void loadAround(anchor);
+    } else {
+      void loadLatest();
+    }
+  }, [loadAround, loadLatest]);
+
+  const handleLimitChange = (value: number) => {
+    limitRef.current = value;
+    setLimit(value);
+    const anchor = anchorRef.current;
+    if (anchor && (anchor.messageId != null || anchor.date)) {
+      void loadAround(anchor);
+    } else {
+      void loadLatest();
+    }
+  };
+
+  const handleJump = async (event: FormEvent) => {
+    event.preventDefault();
+    if (jumping) return;
+    const raw = jumpInput.trim();
+    setJumpError(null);
+    if (!raw) {
+      setJumpError("请输入消息 ID、日期或消息链接");
+      return;
+    }
+
+    if (looksLikeMessageLink(raw)) {
+      setJumping(true);
+      try {
+        const resolved = await api.resolveLink(raw);
+        const targetChatId = String(resolved.chat.id);
+        if (targetChatId === String(chatId)) {
+          const ok = await loadAround({ messageId: resolved.message_id });
+          if (ok) setJumpInput("");
+        } else {
+          navigate(
+            `/chats/${encodeURIComponent(targetChatId)}?message_id=${resolved.message_id}`,
+            { state: { chat: resolved.chat } },
+          );
+          setJumpInput("");
+        }
+      } catch (err) {
+        setJumpError(err instanceof Error ? err.message : "无法打开该消息链接");
+      } finally {
+        setJumping(false);
+      }
+      return;
+    }
+
+    if (/^\d+$/.test(raw)) {
+      const messageId = Number(raw);
+      if (!Number.isSafeInteger(messageId) || messageId <= 0) {
+        setJumpError("消息 ID 必须是正整数");
+        return;
+      }
+      setJumping(true);
+      try {
+        const ok = await loadAround({ messageId });
+        if (ok) setJumpInput("");
+      } finally {
+        setJumping(false);
+      }
+      return;
+    }
+
+    if (!parseDateInput(raw)) {
+      setJumpError(
+        "请输入消息 ID、日期（如 2026-01-01 或 2026-01-01 12:30）或消息链接",
+      );
+      return;
+    }
+    setJumping(true);
+    try {
+      const ok = await loadAround({ date: raw });
+      if (ok) setJumpInput("");
+    } finally {
+      setJumping(false);
+    }
+  };
+
+  const chatTitle = chatInfo?.title || initialChat?.title || `聊天 ${chatId}`;
+  const groupsDesc = groupMessages(items);
+  const groups = [...groupsDesc].reverse();
+  const albumCount = groupsDesc.filter((group) => group.messages.length > 1).length;
+  const oldestId = items.length > 0 ? items[items.length - 1].id : null;
+  const newestId = items.length > 0 ? items[0].id : null;
 
   const handleSelect = (message: MessageItem, options?: SelectOptions) => {
     setSelected({
       message,
-      albumByDefault: Boolean(options?.albumByDefault),
+      albumByDefault: options?.albumByDefault ?? true,
       albumSize: options?.albumSize,
     });
   };
@@ -437,20 +932,19 @@ function ChatMessagesView({
           <div className="chat-header-sub">
             {chatInfo?.username ? `@${chatInfo.username} · ` : ""}
             ID {chatInfo?.id ?? chatId}
-            {initialChat?.date ? ` · 最近活跃 ${formatRelative(initialChat.date)}` : ""}
+            {initialChat?.date
+              ? ` · 最近活跃 ${formatRelative(initialChat.date)}`
+              : ""}
           </div>
         </div>
         <div className="chat-header-actions">
           <label className="header-select">
-            <span>每页</span>
+            <span>每批</span>
             <select
               className="select select-sm"
               value={limit}
-              onChange={(event) => {
-                setLimit(Number(event.target.value));
-                setCursors([0]);
-                setCursorIndex(0);
-              }}
+              onChange={(event) => handleLimitChange(Number(event.target.value))}
+              disabled={loadingInitial}
             >
               <option value={20}>20 条</option>
               <option value={30}>30 条</option>
@@ -460,31 +954,90 @@ function ChatMessagesView({
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={resetToFirstPage}
-            disabled={loading}
+            onClick={reloadCurrent}
+            disabled={loadingInitial}
           >
-            <RefreshCw size={14} className={loading ? "spin" : ""} />
+            <RefreshCw size={14} className={loadingInitial ? "spin" : ""} />
             刷新
           </button>
         </div>
       </div>
 
-      <div className="list-summary" ref={listTopRef}>
+      <form className="jump-bar" onSubmit={(event) => void handleJump(event)}>
+        <div className="jump-bar-row">
+          <div className="jump-input-wrap">
+            <Search size={16} />
+            <input
+              className="input input-sm"
+              value={jumpInput}
+              onChange={(event) => setJumpInput(event.target.value)}
+              placeholder="输入消息 ID、日期（如 2026-01-01 或 2026-01-01 12:30）或消息链接…"
+              spellCheck={false}
+              autoComplete="off"
+              aria-label="跳转到消息或日期"
+              disabled={jumping}
+            />
+          </div>
+          <button
+            type="submit"
+            className="btn btn-primary btn-sm"
+            disabled={jumping || loadingInitial || !jumpInput.trim()}
+          >
+            {jumping ? (
+              <Loader2 size={14} className="spin" />
+            ) : (
+              <Search size={14} />
+            )}
+            跳转
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              if (!loadingInitialRef.current) void loadLatest();
+            }}
+            disabled={loadingInitial || jumping}
+          >
+            <ArrowDownToLine size={14} />
+            回到最新
+          </button>
+        </div>
+        {jumpError && (
+          <div className="jump-feedback jump-feedback-error" role="alert">
+            <AlertCircle size={14} />
+            {jumpError}
+          </div>
+        )}
+        {notice && (
+          <div className="jump-feedback jump-feedback-info">
+            <Info size={14} />
+            {notice}
+          </div>
+        )}
+      </form>
+
+      <div className="list-summary">
         <div>
-          {data && !error ? (
+          {loadingInitial ? (
+            "正在加载消息…"
+          ) : items.length > 0 ? (
             <>
-              第 <strong>{cursorIndex + 1}</strong> 页 · 当前显示{" "}
-              <strong>{items.length}</strong> 条消息
+              已加载 <strong>{items.length}</strong> 条消息 · 时间正序（早 → 晚）
               {albumCount > 0 ? ` · 含 ${albumCount} 个相册` : ""}
-              {data.has_more ? " · 还有更早的消息" : " · 已到达最早消息"}
             </>
+          ) : error ? (
+            "消息读取失败"
           ) : (
-            "按时间倒序，最新消息在前"
+            "这个聊天还没有消息"
           )}
         </div>
-        <div className="summary-page">
-          相册消息已合并显示，点击缩略图或「下载」可选择画质、相册与评论
-        </div>
+        {items.length > 0 && (
+          <div className="summary-page">
+            #{oldestId} – #{newestId} · {hasOlder ? "上方还有更早消息" : "已到最早消息"}
+            {" · "}
+            {hasNewer ? "下方还有更新消息" : "已到最新消息"}
+          </div>
+        )}
       </div>
 
       {error && (
@@ -497,14 +1050,15 @@ function ChatMessagesView({
           <button
             type="button"
             className="btn btn-secondary btn-sm"
-            onClick={() => setRefreshTick((value) => value + 1)}
+            onClick={reloadCurrent}
+            disabled={loadingInitial}
           >
             重试
           </button>
         </div>
       )}
 
-      {loading && !data ? (
+      {loadingInitial && items.length === 0 ? (
         <div className="message-list">
           {Array.from({ length: 6 }).map((_, index) => (
             <div className="message-card message-skeleton" key={index}>
@@ -524,57 +1078,73 @@ function ChatMessagesView({
           </div>
           <h3>这个聊天还没有消息</h3>
           <p>如果是频道或群组，请确认当前账号有权限查看历史消息。</p>
-          {cursorIndex > 0 && (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={goPrev}>
-              返回上一页
-            </button>
-          )}
         </div>
-      ) : (
-        <div className={`message-list ${loading ? "is-loading" : ""}`}>
-          {groups.map((group) =>
-            group.messages.length > 1 ? (
-              <AlbumCard
-                key={group.key}
-                group={group}
-                chatId={chatInfo?.id ?? chatId}
-                onSelect={handleSelect}
-              />
+      ) : items.length > 0 ? (
+        <div className={`message-stream ${loadingInitial ? "is-loading" : ""}`}>
+          <div className="stream-edge" ref={topSentinelRef}>
+            {loadingOlder ? (
+              <span className="stream-edge-status">
+                <Loader2 size={14} className="spin" />
+                正在加载更早的消息…
+              </span>
+            ) : hasOlder ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void loadOlder()}
+              >
+                加载更早的消息
+              </button>
             ) : (
-              <MessageCard
-                key={group.key}
-                message={group.messages[0]}
-                chatId={chatInfo?.id ?? chatId}
-                onSelect={handleSelect}
-              />
-            ),
-          )}
-        </div>
-      )}
+              <span className="stream-edge-status muted">已到达最早消息</span>
+            )}
+          </div>
 
-      {!error && (items.length > 0 || cursorIndex > 0) && (
-        <div className="pager-row">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={goPrev}
-            disabled={cursorIndex <= 0 || loading}
-          >
-            <ChevronLeft size={16} />
-            上一页（更新）
-          </button>
-          <span className="pager-label">第 {cursorIndex + 1} 页</span>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={goNext}
-            disabled={!data?.has_more || loading}
-          >
-            下一页（更早）
-            <ChevronRight size={16} />
-          </button>
+          <div className="message-list">
+            {groups.map((group) =>
+              group.messages.length > 1 ? (
+                <AlbumCard
+                  key={group.key}
+                  group={group}
+                  chatId={chatInfo?.id ?? chatId}
+                  focused={
+                    focusedId !== null &&
+                    group.messages.some((message) => message.id === focusedId)
+                  }
+                  onSelect={handleSelect}
+                />
+              ) : (
+                <MessageCard
+                  key={group.key}
+                  message={group.messages[0]}
+                  chatId={chatInfo?.id ?? chatId}
+                  focused={focusedId === group.messages[0].id}
+                  onSelect={handleSelect}
+                />
+              ),
+            )}
+          </div>
+
+          <div className="stream-edge" ref={bottomSentinelRef}>
+            {loadingNewer ? (
+              <span className="stream-edge-status">
+                <Loader2 size={14} className="spin" />
+                正在加载更新消息…
+              </span>
+            ) : hasNewer ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => void loadNewer()}
+              >
+                加载更新消息
+              </button>
+            ) : (
+              <span className="stream-edge-status muted">已到达最新消息</span>
+            )}
+          </div>
         </div>
-      )}
+      ) : null}
 
       <DownloadOptionsDialog
         open={Boolean(selected)}
@@ -592,6 +1162,25 @@ function ChatMessagesView({
 export function ChatMessagesPage() {
   const { chatId = "" } = useParams();
   const location = useLocation();
+  const [searchParams] = useSearchParams();
   const initialChat = (location.state as LocationState | null)?.chat ?? null;
-  return <ChatMessagesView key={chatId} chatId={chatId} initialChat={initialChat} />;
+  const rawMessageId = searchParams.get("message_id");
+  const parsedMessageId =
+    rawMessageId && /^\d+$/.test(rawMessageId) ? Number(rawMessageId) : null;
+  const initialMessageId =
+    parsedMessageId != null &&
+    Number.isSafeInteger(parsedMessageId) &&
+    parsedMessageId > 0
+      ? parsedMessageId
+      : null;
+  const initialDate = searchParams.get("date");
+  return (
+    <ChatMessagesView
+      key={chatId}
+      chatId={chatId}
+      initialChat={initialChat}
+      initialMessageId={initialMessageId}
+      initialDate={initialDate}
+    />
+  );
 }

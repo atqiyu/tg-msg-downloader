@@ -292,6 +292,46 @@ class DownloadFlowTests(unittest.TestCase):
             self.assertEqual(album["grouped_id"], 555)
             self.assertEqual([m["id"] for m in album["messages"]], [100, 101])
 
+    def test_album_download_is_default_for_album_messages(self):
+        msg_a = make_photo_message(100, grouped_id=555)
+        msg_b = make_photo_message(101, grouped_id=555)
+        client = FakeClient([msg_a, msg_b])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = asyncio.run(
+                download_target(
+                    client,
+                    MessageTarget(chat="testchat", message_id=100),
+                    tmp,
+                )
+            )
+            self.assertEqual(result["message_ids"], [100, 101])
+            self.assertEqual(
+                result["files"],
+                ["media/100/photo_100.jpg", "media/101/photo_101.jpg"],
+            )
+            self.assertTrue((Path(tmp) / "testchat" / "100" / "album.json").is_file())
+
+    def test_album_download_can_be_disabled_explicitly(self):
+        msg_a = make_photo_message(100, grouped_id=555)
+        msg_b = make_photo_message(101, grouped_id=555)
+        client = FakeClient([msg_a, msg_b])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = asyncio.run(
+                download_target(
+                    client,
+                    MessageTarget(chat="testchat", message_id=100),
+                    tmp,
+                    album=False,
+                )
+            )
+            self.assertEqual(result["message_ids"], [100])
+            self.assertEqual(result["files"], ["media/100/photo_100.jpg"])
+            self.assertFalse(
+                (Path(tmp) / "testchat" / "100" / "album.json").exists()
+            )
+
     def test_comments_download(self):
         msg = make_photo_message(
             100,

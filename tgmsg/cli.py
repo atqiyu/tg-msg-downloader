@@ -47,11 +47,20 @@ def add_common_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="视频画质：original=原始文件（默认），best，worst，或分辨率如 1080p/720p/480p",
     )
-    parser.add_argument(
+    album_group = parser.add_mutually_exclusive_group()
+    album_group.add_argument(
         "--album",
+        dest="album",
         action="store_true",
-        help="如果目标消息属于媒体组（相册），下载同组全部消息",
+        help="如果目标消息属于媒体组（相册），下载同组全部消息（默认已开启，保留用于兼容）",
     )
+    album_group.add_argument(
+        "--no-album",
+        dest="album",
+        action="store_false",
+        help="只下载目标消息本身，不自动下载同组相册的其他消息",
+    )
+    parser.set_defaults(album=True)
     parser.add_argument(
         "--comments",
         action="store_true",
@@ -82,7 +91,8 @@ def build_parser() -> argparse.ArgumentParser:
   tgmsg https://t.me/c/1234567890/123
   tgmsg @somechannel 123
   tgmsg somechannel:123
-  tgmsg -1001234567890 123 --album --comments
+  tgmsg -1001234567890 123 --comments
+  tgmsg https://t.me/channel/123 --no-album
   tgmsg https://t.me/channel/123 --no-media
   tgmsg https://t.me/channel/123 --quality 720p
   tgmsg list @somechannel             分页列出消息并交互选择下载
@@ -115,7 +125,7 @@ def build_list_parser() -> argparse.ArgumentParser:
   tgmsg list https://t.me/somechannel/123
 
 交互命令:
-  输入消息 ID   下载该消息（可配合 --album / --comments / --no-media 等选项）
+  输入消息 ID   下载该消息（媒体组相册会自动整组下载；可配合 --no-album / --comments / --no-media 等选项）
   n             下一页（更早的消息）
   p             上一页（更新的消息）
   q             退出

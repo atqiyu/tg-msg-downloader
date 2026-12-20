@@ -12,8 +12,9 @@ node_modules/
 frontend/dist/
 frontend/.vite/
 
-# Runtime web history
+# Runtime web history / single-instance lock
 download_history.json
+.tgmsg-web.lock
 
 # Virtual environments
 .venv/

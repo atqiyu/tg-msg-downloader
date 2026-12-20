@@ -16,7 +16,12 @@ from urllib.parse import quote
 
 from ..links import MessageTarget
 from ..metadata import QualityNotFoundError
-from .gateway import friendly_connection_error, is_connection_error
+from .gateway import (
+    friendly_connection_error,
+    is_connection_error,
+    is_session_locked_error,
+    session_locked_message,
+)
 
 log = logging.getLogger("tgmsg.web.tasks")
 
@@ -54,6 +59,8 @@ def _utc_now() -> str:
 def _clean_error(exc: BaseException) -> str:
     if isinstance(exc, QualityNotFoundError):
         return str(exc)
+    if is_session_locked_error(exc):
+        return session_locked_message()
     if is_connection_error(exc):
         return friendly_connection_error(exc)
     return str(exc).strip() or exc.__class__.__name__
@@ -204,7 +211,7 @@ class DownloadTaskManager:
         target: MessageTarget,
         output_dir: str | Path,
         *,
-        album: bool = False,
+        album: bool = True,
         comments: bool = False,
         comments_limit: Optional[int] = 100,
         no_media: bool = False,

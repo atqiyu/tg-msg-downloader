@@ -112,6 +112,36 @@ export interface MessagesResponse {
   limit: number;
 }
 
+export interface MessagesAroundResponse {
+  chat: ChatInfo;
+  items: MessageItem[];
+  anchor_id: number | null;
+  anchor_found: boolean;
+  anchor_source: string;
+  requested_message_id: number | null;
+  requested_date: string | null;
+  has_newer: boolean;
+  has_older: boolean;
+  newest_id: number | null;
+  oldest_id: number | null;
+  limit: number;
+}
+
+export interface MessagesNewerResponse {
+  chat: ChatInfo;
+  items: MessageItem[];
+  has_newer: boolean;
+  newest_id: number;
+  after_id: number;
+  limit: number;
+}
+
+export interface ResolveLinkResponse {
+  chat: ChatInfo;
+  message_id: number;
+  topic_id: number | null;
+}
+
 export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
 export interface DownloadRequest {

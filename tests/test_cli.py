@@ -28,7 +28,16 @@ class CliParserTests(unittest.TestCase):
     def test_download_parser_with_link(self):
         args = build_parser().parse_args(["https://t.me/channel/123"])
         self.assertEqual(args.message_id, None)
+        # 媒体组相册默认自动整组下载
+        self.assertTrue(args.album)
+
+    def test_album_download_can_be_disabled(self):
+        args = build_parser().parse_args(
+            ["https://t.me/channel/123", "--no-album"]
+        )
         self.assertFalse(args.album)
+        args = build_parser().parse_args(["https://t.me/channel/123", "--album"])
+        self.assertTrue(args.album)
 
     def test_list_parser(self):
         args = build_list_parser().parse_args(

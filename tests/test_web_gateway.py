@@ -1,9 +1,10 @@
 import asyncio
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -14,7 +15,12 @@ from telethon.tl import types
 
 from tgmsg.config import ConfigError, parse_proxy
 from tgmsg.links import MessageTarget
-from tgmsg.web.gateway import GatewayError, NotConfiguredError, TelegramGateway
+from tgmsg.web.gateway import (
+    GatewayError,
+    NotConfiguredError,
+    TelegramGateway,
+    parse_jump_date,
+)
 from tgmsg.web.settings import WebSettings
 
 DT = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
@@ -34,6 +40,7 @@ class FakeAuthClient:
         self.messages = []
         self.logged_out = False
         self.connect_calls = 0
+        self.disconnect_calls = 0
         self.avatar_bytes = JPEG
         self.thumb_bytes = THUMB_JPEG
         self.profile_photo_calls = []
@@ -41,9 +48,17 @@ class FakeAuthClient:
         self.download_file_failures = 0
         self.get_messages_calls = 0
         self.get_entity_calls = 0
+        self.session_locked_methods = {}
+
+    def _maybe_lock(self, method: str) -> None:
+        remaining = self.session_locked_methods.get(method, 0)
+        if remaining > 0:
+            self.session_locked_methods[method] = remaining - 1
+            raise sqlite3.OperationalError("database is locked")
 
     async def connect(self):
         self.connect_calls += 1
+        self._maybe_lock("connect")
         if self.connect_error:
             raise self.connect_error
         self.connected = True
@@ -52,12 +67,15 @@ class FakeAuthClient:
         return self.connected
 
     async def disconnect(self):
+        self.disconnect_calls += 1
         self.connected = False
 
     async def is_user_authorized(self):
+        self._maybe_lock("is_user_authorized")
         return self.authorized
 
     async def get_me(self):
+        self._maybe_lock("get_me")
         return SimpleNamespace(
             id=777,
             first_name="Test",
@@ -67,10 +85,12 @@ class FakeAuthClient:
         )
 
     async def send_code_request(self, phone):
+        self._maybe_lock("send_code_request")
         self.last_phone = phone
         return SimpleNamespace(phone_code_hash=self.phone_code_hash, timeout=60)
 
     async def sign_in(self, phone=None, code=None, phone_code_hash=None, password=None):
+        self._maybe_lock("sign_in")
         if code is not None:
             if code == "NEED2FA":
                 raise errors.SessionPasswordNeededError(request=None)
@@ -107,13 +127,38 @@ class FakeAuthClient:
             broadcast=True,
         )
 
-    async def get_messages(self, entity, limit=None, offset_id=0, ids=None):
+    async def get_messages(
+        self,
+        entity,
+        limit=None,
+        offset_id=0,
+        ids=None,
+        offset_date=None,
+        reverse=False,
+    ):
         self.get_messages_calls += 1
+        self._maybe_lock("get_messages")
         if ids is not None:
-            return [m for m in self.messages if m.id == ids]
-        ordered = sorted(self.messages, key=lambda m: m.id, reverse=True)
+            by_id = {m.id: m for m in self.messages}
+            if isinstance(ids, (list, tuple, range)):
+                return [by_id.get(i) for i in ids]
+            return by_id.get(ids)
+        if offset_date is not None:
+            candidates = sorted(
+                (m for m in self.messages if m.date < offset_date),
+                key=lambda m: m.id,
+                reverse=True,
+            )
+            return candidates[:limit] if limit is not None else candidates
+        ordered = sorted(self.messages, key=lambda m: m.id)
+        if reverse:
+            candidates = [
+                m for m in ordered if m.id > offset_id
+            ] if offset_id else list(ordered)
+            return candidates[:limit] if limit is not None else candidates
         if offset_id:
             ordered = [m for m in ordered if m.id < offset_id]
+        ordered.sort(key=lambda m: m.id, reverse=True)
         if limit is not None:
             ordered = ordered[:limit]
         return ordered
@@ -940,6 +985,389 @@ class GatewayAlbumPaginationTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(page["next_offset_id"], ids[-1])
                         offset_id = page["next_offset_id"]
                     self.assertEqual(seen, list(range(120, 100, -1)))
+
+
+class ParseJumpDateTests(unittest.TestCase):
+    def test_parse_iso_and_naive_formats(self):
+        self.assertEqual(
+            parse_jump_date("2026-01-02T03:04:05Z"),
+            datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            parse_jump_date("2026-01-02T03:04:05+08:00"),
+            datetime(2026, 1, 1, 19, 4, 5, tzinfo=timezone.utc),
+        )
+        naive = datetime(2026, 1, 2, 3, 4, 5).astimezone().astimezone(timezone.utc)
+        self.assertEqual(parse_jump_date("2026/01/02 03:04:05"), naive)
+        self.assertEqual(parse_jump_date("2026.01.02 03:04:05"), naive)
+
+    def test_invalid_date_raises(self):
+        for value in ("", "hello", "2026-13-01", "2026-02-30 10:00", "20260102"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    parse_jump_date(value)
+
+
+class GatewayMessageContextTests(unittest.IsolatedAsyncioTestCase):
+    def _gateway(self, tmp, messages):
+        settings = make_settings(tmp, {"api_id": 1, "api_hash": "hash-123456"})
+        created = []
+
+        def factory(cfg):
+            client = FakeAuthClient(cfg, authorized=True)
+            client.messages = messages
+            created.append(client)
+            return client
+
+        gateway = TelegramGateway(settings, client_factory=factory)
+        return gateway, created
+
+    async def test_around_anchor_keeps_album_and_both_directions(self):
+        gid = 700
+        messages = [
+            make_message(110, "new3"),
+            make_message(109, "new2"),
+            make_message(108, "new1"),
+            make_message(107, "a1", grouped_id=gid),
+            make_message(106, "a2", grouped_id=gid),
+            make_message(105, "a3", grouped_id=gid),
+            make_message(104, "old1"),
+            make_message(103, "old2"),
+            make_message(102, "old3"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, _ = self._gateway(tmp, messages)
+            result = await gateway.get_messages_around(
+                "-1001234567890", message_id=106, limit=2
+            )
+            ids = [m["id"] for m in result["items"]]
+            self.assertEqual(ids, [109, 108, 107, 106, 105, 104, 103])
+            album_ids = [
+                m["id"] for m in result["items"] if m["grouped_id"] == "700"
+            ]
+            self.assertEqual(album_ids, [107, 106, 105])
+            self.assertEqual(result["anchor_id"], 106)
+            self.assertEqual(result["anchor_source"], "message")
+            self.assertTrue(result["anchor_found"])
+            self.assertTrue(result["has_newer"])
+            self.assertTrue(result["has_older"])
+            self.assertEqual(result["newest_id"], 109)
+            self.assertEqual(result["oldest_id"], 103)
+
+    async def test_around_expands_albums_at_both_page_edges(self):
+        messages = [
+            make_message(129, "new album 2", grouped_id=801),
+            make_message(128, "new album 1", grouped_id=801),
+            make_message(127, "anchor"),
+            make_message(126, "old album 3", grouped_id=802),
+            make_message(125, "old album 2", grouped_id=802),
+            make_message(124, "old album 1", grouped_id=802),
+            make_message(123, "older solo"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, _ = self._gateway(tmp, messages)
+            result = await gateway.get_messages_around(
+                "-1001234567890", message_id=127, limit=1
+            )
+            ids = [m["id"] for m in result["items"]]
+            self.assertEqual(ids, [129, 128, 127, 126, 125, 124])
+            self.assertFalse(result["has_newer"])
+            self.assertTrue(result["has_older"])
+
+    async def test_date_jump_uses_first_message_at_or_after_date(self):
+        base = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+        messages = []
+        for index, mid in enumerate(range(100, 106)):
+            msg = make_message(mid, f"message {mid}")
+            msg.date = base + timedelta(minutes=index)
+            messages.append(msg)
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, _ = self._gateway(tmp, messages)
+            target = base + timedelta(minutes=2, seconds=30)
+            result = await gateway.get_messages_around(
+                "-1001234567890", date=target.isoformat(), limit=2
+            )
+            self.assertEqual(result["anchor_id"], 103)
+            self.assertEqual(result["anchor_source"], "date")
+            self.assertTrue(result["anchor_found"])
+            self.assertEqual(
+                [m["id"] for m in result["items"]], [105, 104, 103, 102, 101]
+            )
+            self.assertFalse(result["has_newer"])
+            self.assertTrue(result["has_older"])
+
+            # 早于最早的日期 -> 定位到最早消息
+            before_all = await gateway.get_messages_around(
+                "-1001234567890",
+                date=(base - timedelta(days=2)).isoformat(),
+                limit=1,
+            )
+            self.assertEqual(before_all["anchor_id"], 100)
+            self.assertEqual(before_all["anchor_source"], "date")
+            self.assertTrue(before_all["has_newer"])
+            self.assertFalse(before_all["has_older"])
+
+            # 晚于最新的日期 -> 定位到最新消息
+            after_all = await gateway.get_messages_around(
+                "-1001234567890",
+                date=(base + timedelta(days=2)).isoformat(),
+                limit=1,
+            )
+            self.assertEqual(after_all["anchor_id"], 105)
+            self.assertFalse(after_all["has_newer"])
+            self.assertTrue(after_all["has_older"])
+
+    async def test_missing_message_id_falls_back_to_nearest_position(self):
+        messages = [make_message(mid, f"m{mid}") for mid in (103, 102, 101, 100)]
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, _ = self._gateway(tmp, messages)
+            result = await gateway.get_messages_around(
+                "-1001234567890", message_id=150, limit=1
+            )
+            self.assertEqual(result["anchor_id"], 103)
+            self.assertEqual(result["anchor_source"], "nearby")
+            self.assertFalse(result["anchor_found"])
+            self.assertEqual(result["requested_message_id"], 150)
+            self.assertEqual([m["id"] for m in result["items"]], [103, 102])
+
+            below = await gateway.get_messages_around(
+                "-1001234567890", message_id=50, limit=1
+            )
+            self.assertEqual(below["anchor_id"], 100)
+            self.assertEqual(below["anchor_source"], "nearby")
+            self.assertFalse(below["anchor_found"])
+
+            with self.assertRaises(ValueError):
+                await gateway.get_messages_around("-1001234567890", limit=2)
+            with self.assertRaises(ValueError):
+                await gateway.get_messages_around(
+                    "-1001234567890", message_id=100, date="2026-01-01"
+                )
+            with self.assertRaises(ValueError):
+                await gateway.get_messages_around(
+                    "-1001234567890", message_id=0
+                )
+            with self.assertRaises(ValueError):
+                await gateway.get_messages_around(
+                    "-1001234567890", date="not-a-date"
+                )
+
+    async def test_around_empty_chat(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, _ = self._gateway(tmp, [])
+            result = await gateway.get_messages_around(
+                "-1001234567890", message_id=1, limit=5
+            )
+            self.assertEqual(result["items"], [])
+            self.assertIsNone(result["anchor_id"])
+            self.assertEqual(result["anchor_source"], "empty")
+            self.assertFalse(result["has_newer"])
+            self.assertFalse(result["has_older"])
+            self.assertIsNone(result["newest_id"])
+            self.assertIsNone(result["oldest_id"])
+
+    async def test_list_messages_newer_preserves_album_boundary(self):
+        gid = 900
+        messages = [
+            make_message(112, "112"),
+            make_message(111, "111"),
+            make_message(110, "album 3", grouped_id=gid),
+            make_message(109, "album 2", grouped_id=gid),
+            make_message(108, "album 1", grouped_id=gid),
+            make_message(107, "107"),
+            make_message(106, "106"),
+            make_message(105, "105"),
+            make_message(104, "104"),
+            make_message(103, "103"),
+            make_message(102, "102"),
+            make_message(101, "101"),
+            make_message(100, "100"),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, _ = self._gateway(tmp, messages)
+            chat_id = "-1001234567890"
+
+            page = await gateway.list_messages_newer(
+                chat_id, after_id=100, limit=2
+            )
+            self.assertEqual([m["id"] for m in page["items"]], [102, 101])
+            self.assertTrue(page["has_newer"])
+            self.assertEqual(page["newest_id"], 102)
+
+            album_page = await gateway.list_messages_newer(
+                chat_id, after_id=107, limit=2
+            )
+            self.assertEqual(
+                [m["id"] for m in album_page["items"]], [110, 109, 108]
+            )
+            self.assertTrue(
+                all(m["grouped_id"] == str(gid) for m in album_page["items"])
+            )
+            self.assertTrue(album_page["has_newer"])
+            self.assertEqual(album_page["newest_id"], 110)
+
+            last = await gateway.list_messages_newer(
+                chat_id, after_id=112, limit=2
+            )
+            self.assertEqual(last["items"], [])
+            self.assertFalse(last["has_newer"])
+            self.assertEqual(last["newest_id"], 112)
+
+            with self.assertRaises(ValueError):
+                await gateway.list_messages_newer(chat_id, after_id=100, limit=0)
+            with self.assertRaises(ValueError):
+                await gateway.list_messages_newer(chat_id, after_id=-1, limit=2)
+
+    async def test_resolve_message_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway, _ = self._gateway(tmp, [])
+            resolved = await gateway.resolve_message_link(
+                "https://t.me/technews/42"
+            )
+            self.assertEqual(resolved["chat"]["id"], -1001234567890)
+            self.assertEqual(resolved["chat"]["title"], "Test Chat")
+            self.assertEqual(resolved["message_id"], 42)
+            self.assertIsNone(resolved["topic_id"])
+
+            resolved_topic = await gateway.resolve_message_link(
+                "https://t.me/technews/7/43"
+            )
+            self.assertEqual(resolved_topic["message_id"], 43)
+            self.assertEqual(resolved_topic["topic_id"], 7)
+
+            with self.assertRaises(ValueError):
+                await gateway.resolve_message_link("https://t.me/+invite")
+            with self.assertRaises(ValueError):
+                await gateway.resolve_message_link("not-a-target")
+
+
+class GatewaySessionRecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def _gateway(self, tmp, factory):
+        settings = make_settings(tmp, {"api_id": 1, "api_hash": "hash-123456"})
+        return TelegramGateway(settings, client_factory=factory)
+
+    async def test_disconnected_old_client_is_explicitly_disconnected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            created = []
+
+            def factory(cfg):
+                client = FakeAuthClient(cfg, authorized=True)
+                created.append(client)
+                return client
+
+            gateway = self._gateway(tmp, factory)
+            status = await gateway.status()
+            self.assertTrue(status["authorized"])
+            self.assertEqual(len(created), 1)
+            first = created[0]
+
+            first.connected = False
+            status = await gateway.status()
+            self.assertTrue(status["authorized"])
+            self.assertEqual(len(created), 2)
+            self.assertGreaterEqual(first.disconnect_calls, 1)
+            self.assertIs(gateway.client, created[1])
+            await gateway.close()
+
+    async def test_status_self_heals_once_when_session_is_locked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            created = []
+
+            def factory(cfg):
+                client = FakeAuthClient(cfg, authorized=True)
+                if not created:
+                    client.session_locked_methods["is_user_authorized"] = 1
+                created.append(client)
+                return client
+
+            gateway = self._gateway(tmp, factory)
+            status = await gateway.status()
+            self.assertTrue(status["authorized"])
+            self.assertIsNone(status["connection_error"])
+            self.assertEqual(len(created), 2)
+            self.assertGreaterEqual(created[0].disconnect_calls, 1)
+            self.assertIs(gateway.client, created[1])
+            await gateway.close()
+
+    async def test_locked_connect_and_factory_self_heal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            created = []
+
+            def factory(cfg):
+                client = FakeAuthClient(cfg, authorized=True)
+                if not created:
+                    client.session_locked_methods["connect"] = 1
+                created.append(client)
+                return client
+
+            gateway = self._gateway(tmp, factory)
+            status = await gateway.status()
+            self.assertTrue(status["authorized"])
+            self.assertEqual(len(created), 2)
+            self.assertGreaterEqual(created[0].disconnect_calls, 1)
+            await gateway.close()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = {"count": 0}
+
+            def factory(cfg):
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise sqlite3.OperationalError("database is locked")
+                return FakeAuthClient(cfg, authorized=True)
+
+            gateway = self._gateway(tmp, factory)
+            status = await gateway.status()
+            self.assertTrue(status["authorized"])
+            self.assertEqual(calls["count"], 2)
+            await gateway.close()
+
+    async def test_persistent_lock_returns_friendly_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = {"count": 0}
+
+            def factory(cfg):
+                calls["count"] += 1
+                raise sqlite3.OperationalError("database is locked")
+
+            gateway = self._gateway(tmp, factory)
+            status = await gateway.status()
+            self.assertFalse(status["authorized"])
+            self.assertIn("本地会话数据库被占用", status["connection_error"])
+            self.assertIn("tgmsg-web", status["connection_error"])
+            self.assertEqual(calls["count"], 2)
+
+            with self.assertRaises(GatewayError) as ctx:
+                await gateway.send_code("+8613800138000")
+            self.assertIn("本地会话数据库被占用", str(ctx.exception))
+            self.assertEqual(calls["count"], 4)
+            await gateway.close()
+
+    async def test_login_self_heals_when_sign_in_hits_locked_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            created = []
+
+            def factory(cfg):
+                client = FakeAuthClient(cfg)
+                created.append(client)
+                return client
+
+            gateway = self._gateway(tmp, factory)
+            await gateway.update_config(
+                {"api_id": 123, "api_hash": "hash-abcdef"}
+            )
+            sent = await gateway.send_code("+8613800138000")
+            self.assertTrue(sent["sent"])
+            self.assertEqual(len(created), 1)
+            created[0].session_locked_methods["sign_in"] = 1
+
+            result = await gateway.verify_code("12345")
+            self.assertTrue(result["authorized"])
+            self.assertEqual(len(created), 2)
+            self.assertGreaterEqual(created[0].disconnect_calls, 1)
+            self.assertTrue(created[1].authorized)
+            self.assertEqual(gateway._auth, {})
+            await gateway.close()
 
 
 class GatewayDownloadTests(unittest.IsolatedAsyncioTestCase):

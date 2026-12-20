@@ -259,6 +259,100 @@ class ApiFakeGateway:
             "limit": limit,
         }
 
+    async def get_messages_around(
+        self, chat_id, *, message_id=None, date=None, limit=20
+    ):
+        self.calls.append(
+            (
+                "get_messages_around",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "date": date,
+                    "limit": limit,
+                },
+            )
+        )
+        if message_id is None and not date:
+            raise ValueError("请提供 message_id 或 date 之一")
+        if message_id is not None and date:
+            raise ValueError("message_id 与 date 只能提供一个")
+        items = sorted(self.messages, key=lambda m: m["id"], reverse=True)
+        anchor = items[0]["id"] if items else None
+        return {
+            "chat": {
+                "id": int(chat_id) if str(chat_id).lstrip("-").isdigit() else 0,
+                "title": "Tech News",
+                "chat_type": "channel",
+                "chat_type_label": "频道",
+                "username": "technews",
+                "has_photo": True,
+                "photo_id": "555",
+            },
+            "items": items,
+            "anchor_id": anchor,
+            "anchor_found": True,
+            "anchor_source": "message" if message_id is not None else "date",
+            "requested_message_id": message_id,
+            "requested_date": date,
+            "has_newer": True,
+            "has_older": True,
+            "newest_id": items[0]["id"] if items else None,
+            "oldest_id": items[-1]["id"] if items else None,
+            "limit": limit,
+        }
+
+    async def list_messages_newer(self, chat_id, *, after_id, limit=20):
+        self.calls.append(
+            (
+                "list_messages_newer",
+                {"chat_id": chat_id, "after_id": after_id, "limit": limit},
+            )
+        )
+        items = sorted(
+            (m for m in self.messages if m["id"] > after_id),
+            key=lambda m: m["id"],
+            reverse=True,
+        )
+        has_newer = len(items) > limit
+        items = items[:limit]
+        return {
+            "chat": {
+                "id": int(chat_id) if str(chat_id).lstrip("-").isdigit() else 0,
+                "title": "Tech News",
+                "chat_type": "channel",
+                "chat_type_label": "频道",
+                "username": "technews",
+                "has_photo": True,
+                "photo_id": "555",
+            },
+            "items": items,
+            "has_newer": has_newer,
+            "newest_id": items[0]["id"] if items else after_id,
+            "after_id": after_id,
+            "limit": limit,
+        }
+
+    async def resolve_message_link(self, target):
+        self.calls.append(("resolve_message_link", target))
+        from tgmsg.links import parse_target
+
+        parsed = parse_target(target)
+        chat_id = parsed.chat if isinstance(parsed.chat, int) else -100111
+        return {
+            "chat": {
+                "id": chat_id,
+                "title": "Tech News",
+                "chat_type": "channel",
+                "chat_type_label": "频道",
+                "username": "technews",
+                "has_photo": True,
+                "photo_id": "555",
+            },
+            "message_id": parsed.message_id,
+            "topic_id": parsed.topic_id,
+        }
+
     async def get_chat_avatar(self, chat_id):
         self.calls.append(("get_chat_avatar", chat_id))
         if self.avatar_bytes is None:
@@ -504,6 +598,68 @@ class WebApiTests(unittest.TestCase):
         bad_limit = self.client.get("/api/chats/-100111/messages?limit=0")
         self.assertEqual(bad_limit.status_code, 422)
 
+        around = self.client.get(
+            "/api/chats/-100111/messages/around?message_id=104&limit=2"
+        )
+        self.assertEqual(around.status_code, 200)
+        around_payload = around.json()
+        self.assertEqual(around_payload["anchor_id"], 105)
+        call = [c for c in self.gateway.calls if c[0] == "get_messages_around"][-1]
+        self.assertEqual(
+            call[1],
+            {"chat_id": "-100111", "message_id": 104, "date": None, "limit": 2},
+        )
+
+        around_date = self.client.get(
+            "/api/chats/-100111/messages/around?date=2026-01-01%2008:00&limit=3"
+        )
+        self.assertEqual(around_date.status_code, 200)
+        call = [c for c in self.gateway.calls if c[0] == "get_messages_around"][-1]
+        self.assertEqual(call[1]["date"], "2026-01-01 08:00")
+
+        missing_anchor = self.client.get("/api/chats/-100111/messages/around")
+        self.assertEqual(missing_anchor.status_code, 400)
+        both_anchor = self.client.get(
+            "/api/chats/-100111/messages/around?message_id=104&date=2026-01-01"
+        )
+        self.assertEqual(both_anchor.status_code, 400)
+        bad_anchor_limit = self.client.get(
+            "/api/chats/-100111/messages/around?message_id=104&limit=0"
+        )
+        self.assertEqual(bad_anchor_limit.status_code, 422)
+
+        newer = self.client.get(
+            "/api/chats/-100111/messages/newer?after_id=104&limit=2"
+        )
+        self.assertEqual(newer.status_code, 200)
+        self.assertEqual([m["id"] for m in newer.json()["items"]], [105])
+        call = [c for c in self.gateway.calls if c[0] == "list_messages_newer"][-1]
+        self.assertEqual(
+            call[1], {"chat_id": "-100111", "after_id": 104, "limit": 2}
+        )
+        self.assertEqual(
+            self.client.get("/api/chats/-100111/messages/newer").status_code, 422
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/chats/-100111/messages/newer?after_id=0"
+            ).status_code,
+            422,
+        )
+
+        resolved = self.client.post(
+            "/api/resolve-link",
+            json={"target": "https://t.me/technews/104"},
+        )
+        self.assertEqual(resolved.status_code, 200)
+        resolved_payload = resolved.json()
+        self.assertEqual(resolved_payload["chat"]["id"], -100111)
+        self.assertEqual(resolved_payload["message_id"], 104)
+        empty_link = self.client.post("/api/resolve-link", json={"target": "  "})
+        self.assertEqual(empty_link.status_code, 400)
+        bad_link = self.client.post("/api/resolve-link", json={"target": "hello"})
+        self.assertEqual(bad_link.status_code, 400)
+
     def test_chat_avatar_and_message_thumbnail_endpoints(self):
         chat_list = self.client.get("/api/chats").json()
         self.assertTrue(chat_list["items"][0]["has_photo"])
@@ -581,7 +737,8 @@ class WebApiTests(unittest.TestCase):
         self.assertEqual(download_call["target"].message_id, 100)
         self.assertTrue(download_call["comments"])
         self.assertEqual(download_call["comments_limit"], 7)
-        self.assertFalse(download_call["album"])
+        # 未显式指定 album 时默认自动下载同组相册
+        self.assertTrue(download_call["album"])
         self.assertEqual(download_call["quality"], "720p")
 
         media_url = artifacts["media/100/clip_720p.mp4"]["url"]
@@ -651,6 +808,17 @@ class WebApiTests(unittest.TestCase):
             json={"target": "https://t.me/testchat/1", "message_id": 2},
         )
         self.assertEqual(link_with_id.status_code, 400)
+
+    def test_download_album_can_be_explicitly_disabled(self):
+        response = self.client.post(
+            "/api/downloads",
+            json={"target": "https://t.me/testchat/100", "album": False},
+        )
+        self.assertEqual(response.status_code, 202)
+        task = self._wait_terminal(response.json()["id"])
+        self.assertEqual(task["status"], "completed")
+        download_call = [c for c in self.gateway.calls if c[0] == "download"][-1][1]
+        self.assertFalse(download_call["album"])
 
     def test_failed_task_and_error_responses(self):
         self.gateway.fail = True

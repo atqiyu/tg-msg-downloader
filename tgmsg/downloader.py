@@ -138,7 +138,7 @@ async def download_target(
     output_dir: str | Path,
     *,
     entity=None,
-    album: bool = False,
+    album: bool = True,
     comments: bool = False,
     comments_limit: Optional[int] = 100,
     no_media: bool = False,
@@ -159,6 +159,12 @@ async def download_target(
         messages = await fetch_album(client, entity, message)
     else:
         messages = [message]
+    comment_source = message
+    if len(messages) > 1:
+        comment_source = next(
+            (msg for msg in messages if getattr(msg, "replies", None) is not None),
+            message,
+        )
 
     target_dir = Path(output_dir) / chat_slug(entity) / str(message.id)
     media_root = target_dir / "media"
@@ -250,7 +256,9 @@ async def download_target(
     comment_metas: List[Dict[str, Any]] = []
     if comments:
         effective_limit = None if comments_limit in (None, 0) else comments_limit
-        raw_comments = await fetch_comments(client, entity, message, effective_limit)
+        raw_comments = await fetch_comments(
+            client, entity, comment_source, effective_limit
+        )
         comment_metas = [build_comment_metadata(c) for c in raw_comments]
         _write_json(target_dir / "comments.json", comment_metas)
         (target_dir / "comments.txt").write_text(

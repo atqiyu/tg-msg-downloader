@@ -63,11 +63,15 @@ class DownloadCreate(BaseModel):
     target: Optional[str] = None
     chat: Optional[str] = None
     message_id: Optional[int] = None
-    album: bool = False
+    album: Optional[bool] = None
     comments: bool = False
     comments_limit: Optional[int] = None
     no_media: bool = False
     quality: Optional[str] = None
+
+
+class ResolveLinkRequest(BaseModel):
+    target: str
 
 
 def find_static_dir() -> Optional[Path]:
@@ -320,6 +324,43 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise _http_error(exc) from exc
 
+    @app.get("/api/chats/{chat_id}/messages/around")
+    async def messages_around(
+        chat_id: str,
+        message_id: Optional[int] = Query(None, ge=1),
+        date: Optional[str] = None,
+        limit: int = Query(20, ge=1, le=100),
+    ):
+        try:
+            return await gateway.get_messages_around(
+                chat_id, message_id=message_id, date=date, limit=limit
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _http_error(exc) from exc
+
+    @app.get("/api/chats/{chat_id}/messages/newer")
+    async def messages_newer(
+        chat_id: str,
+        after_id: int = Query(..., ge=1),
+        limit: int = Query(20, ge=1, le=100),
+    ):
+        try:
+            return await gateway.list_messages_newer(
+                chat_id, after_id=after_id, limit=limit
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _http_error(exc) from exc
+
+    @app.post("/api/resolve-link")
+    async def resolve_link(payload: ResolveLinkRequest):
+        target = (payload.target or "").strip()
+        if not target:
+            raise HTTPException(status_code=400, detail="请输入消息链接")
+        try:
+            return await gateway.resolve_message_link(target)
+        except Exception as exc:  # noqa: BLE001
+            raise _http_error(exc) from exc
+
     def _image_response(data: bytes, mime: str) -> Response:
         return Response(
             content=data,
@@ -403,7 +444,7 @@ def create_app(
                 task = await tasks.submit(
                     target,
                     config["output_dir_resolved"],
-                    album=payload.album,
+                    album=True if payload.album is None else payload.album,
                     comments=payload.comments,
                     comments_limit=comments_limit,
                     no_media=payload.no_media,
