@@ -13,6 +13,15 @@
 #ifndef ProjectRoot
   #define ProjectRoot "..\.."
 #endif
+#ifndef ArchSuffix
+  #define ArchSuffix "x64"
+#endif
+#ifndef ArchAllowed
+  #define ArchAllowed "x64compatible"
+#endif
+#ifndef ArchInstall64
+  #define ArchInstall64 "x64compatible"
+#endif
 
 [Setup]
 AppId={{B6D7B4F1-7C7A-4D1E-9D1B-6C2D9A4E8F10}
@@ -28,15 +37,15 @@ DefaultGroupName=TG Message Downloader
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir={#OutputDir}
-OutputBaseFilename=tg-msg-downloader-setup-{#AppVersion}-windows-x64
+OutputBaseFilename=tg-msg-downloader-setup-{#AppVersion}-windows-{#ArchSuffix}
 SetupIconFile={#ProjectRoot}\packaging\assets\icon.ico
 UninstallDisplayIcon={app}\tgmsg-web.exe
 UninstallDisplayName=TG Message Downloader
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#ArchInstall64}
 VersionInfoVersion={#AppVersion}.0
 VersionInfoProductName=TG Message Downloader
 VersionInfoProductVersion={#AppVersion}

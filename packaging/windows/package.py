@@ -1,7 +1,9 @@
-"""生成 Windows 便携 zip（并可选调用 Inno Setup 生成安装程序）。"""
+"""生成 Windows 便携 zip 与 Inno Setup 安装程序（支持 x64 / ARM64）。"""
 
 from __future__ import annotations
 
+import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -19,9 +21,18 @@ def get_version() -> str:
     return tgmsg.__version__
 
 
-def build_portable(version: str) -> Path:
-    name = f"tgmsg-web-{version}-windows-x64-portable"
-    stage_parent = ROOT / "build" / "portable"
+def detect_arch() -> str:
+    machine = platform.machine().lower()
+    if machine in ("amd64", "x86_64", "x64"):
+        return "x64"
+    if machine in ("arm64", "aarch64"):
+        return "arm64"
+    raise SystemExit(f"不支持的 Windows 架构: {platform.machine()}")
+
+
+def build_portable(version: str, arch: str) -> Path:
+    name = f"tgmsg-web-{version}-windows-{arch}-portable"
+    stage_parent = ROOT / "build" / "portable" / arch
     stage = stage_parent / name
     if stage.exists():
         shutil.rmtree(stage)
@@ -32,16 +43,20 @@ def build_portable(version: str) -> Path:
     return Path(archive)
 
 
-def build_installer(version: str, iscc: Path) -> Path:
-    installer = OUT / f"tg-msg-downloader-setup-{version}-windows-x64.exe"
+def build_installer(version: str, iscc: Path, arch: str) -> Path:
+    installer = OUT / f"tg-msg-downloader-setup-{version}-windows-{arch}.exe"
     if installer.exists():
         installer.unlink()
+    allowed = "arm64" if arch == "arm64" else "x64compatible"
     cmd = [
         str(iscc),
         f"/DAppVersion={version}",
         f"/DSourceDir={DIST}",
         f"/DOutputDir={OUT}",
         f"/DProjectRoot={ROOT}",
+        f"/DArchSuffix={arch}",
+        f"/DArchAllowed={allowed}",
+        f"/DArchInstall64={allowed}",
         str(ROOT / "packaging" / "windows" / "installer.iss"),
     ]
     result = subprocess.run(cmd, cwd=ROOT)
@@ -54,13 +69,18 @@ def build_installer(version: str, iscc: Path) -> Path:
 
 def main() -> int:
     version = sys.argv[1] if len(sys.argv) > 1 else get_version()
+    arch = (sys.argv[3] if len(sys.argv) > 3 else os.getenv("TGMSG_ARCH") or detect_arch()).lower()
+    if arch not in ("x64", "arm64"):
+        print(f"不支持的架构: {arch}（仅支持 x64 / arm64）", file=sys.stderr)
+        return 1
     if not (DIST / "tgmsg-web.exe").is_file():
         print(f"未找到 {DIST / 'tgmsg-web.exe'}，请先运行 python packaging/build.py", file=sys.stderr)
         return 1
-    archive = build_portable(version)
-    print(f"Portable zip: {archive}")
 
-    iscc_arg = sys.argv[2] if len(sys.argv) > 2 else None
+    archive = build_portable(version, arch)
+    print(f"Portable zip ({arch}): {archive}")
+
+    iscc_arg = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
     iscc = Path(iscc_arg) if iscc_arg else None
     if iscc is None:
         for candidate in (
@@ -71,7 +91,7 @@ def main() -> int:
                 iscc = candidate
                 break
     if iscc and iscc.is_file():
-        print(f"Inno Setup installer: {build_installer(version, iscc)}")
+        print(f"Inno Setup installer ({arch}): {build_installer(version, iscc, arch)}")
     else:
         print("未找到 ISCC.exe，跳过安装程序构建（便携 zip 已生成）")
     return 0

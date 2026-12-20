@@ -7,19 +7,35 @@ VERSION="${1:-$(cd "${ROOT}" && python3 -c 'import tgmsg; print(tgmsg.__version_
 DIST="${ROOT}/dist/pyinstaller/tgmsg-web"
 OUT="${ROOT}/release"
 
+ARCH_RAW="$(uname -m)"
+case "${ARCH_RAW}" in
+  x86_64|amd64|x64)
+    DEB_ARCH="amd64"
+    TAR_ARCH="x64"
+    ;;
+  aarch64|arm64)
+    DEB_ARCH="arm64"
+    TAR_ARCH="arm64"
+    ;;
+  *)
+    echo "错误：不支持的 Linux 架构 ${ARCH_RAW}（仅支持 x86_64 与 aarch64/arm64）" >&2
+    exit 1
+    ;;
+esac
+
 if [ ! -x "${DIST}/tgmsg-web" ] || [ ! -d "${DIST}/_internal" ]; then
   echo "错误：未找到 PyInstaller 构建产物 ${DIST}/tgmsg-web，请先运行 python packaging/build.py" >&2
   exit 1
 fi
 
 mkdir -p "${OUT}"
-rm -f "${OUT}/tgmsg-web-${VERSION}-linux-x64.tar.gz" "${OUT}/tgmsg-web_${VERSION}_amd64.deb"
+rm -f "${OUT}/tgmsg-web-${VERSION}-linux-${TAR_ARCH}.tar.gz" "${OUT}/tgmsg-web_${VERSION}_${DEB_ARCH}.deb"
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "${TMP}"' EXIT
 
 # ------------------------------------------------------------------ 便携 tar.gz
-PKG_NAME="tgmsg-web-${VERSION}-linux-x64"
+PKG_NAME="tgmsg-web-${VERSION}-linux-${TAR_ARCH}"
 PKG_DIR="${TMP}/tar/${PKG_NAME}"
 mkdir -p "${PKG_DIR}"
 cp -a "${DIST}/." "${PKG_DIR}/"
@@ -69,7 +85,7 @@ Package: tgmsg-web
 Version: ${VERSION}
 Section: net
 Priority: optional
-Architecture: amd64
+Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_SIZE}
 Maintainer: atqiyu <1317436857@qq.com>
 Homepage: https://github.com/atqiyu/tg-msg-downloader
@@ -79,7 +95,7 @@ Description: Telegram message downloader with a local WebUI
 EOF
 chmod 644 "${DEB}/DEBIAN/control"
 
-dpkg-deb --build --root-owner-group "${DEB}" "${OUT}/tgmsg-web_${VERSION}_amd64.deb"
+dpkg-deb --build --root-owner-group "${DEB}" "${OUT}/tgmsg-web_${VERSION}_${DEB_ARCH}.deb"
 
-echo "Linux packages written to ${OUT}:"
-ls -lh "${OUT}/${PKG_NAME}.tar.gz" "${OUT}/tgmsg-web_${VERSION}_amd64.deb"
+echo "Linux packages written to ${OUT} (${ARCH_RAW}, deb arch ${DEB_ARCH}):"
+ls -lh "${OUT}/${PKG_NAME}.tar.gz" "${OUT}/tgmsg-web_${VERSION}_${DEB_ARCH}.deb"

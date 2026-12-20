@@ -35,33 +35,41 @@
 
 前往 [GitHub Releases](https://github.com/atqiyu/tg-msg-downloader/releases) 下载对应系统的文件：
 
-### Windows x64
+### Windows（x64 / ARM64）
 
-| 文件 | 说明 |
-|------|------|
-| `tg-msg-downloader-setup-<版本>-windows-x64.exe` | 一键安装程序：双击安装，自动创建开始菜单与桌面快捷方式，安装完成后可立即启动 |
-| `tgmsg-web-<版本>-windows-x64-portable.zip` | 便携版：解压后双击 `tgmsg-web.exe` 即可 |
+| 架构 | 文件 | 说明 |
+|------|------|------|
+| x64 | `tg-msg-downloader-setup-<版本>-windows-x64.exe` | 一键安装程序：双击安装，自动创建开始菜单与桌面快捷方式，安装完成后可立即启动 |
+| x64 | `tgmsg-web-<版本>-windows-x64-portable.zip` | 便携版：解压后双击 `tgmsg-web.exe` 即可 |
+| ARM64 | `tg-msg-downloader-setup-<版本>-windows-arm64.exe` | Windows 11 ARM64 一键安装程序（骁龙本、Parallels ARM 虚拟机等） |
+| ARM64 | `tgmsg-web-<版本>-windows-arm64-portable.zip` | Windows 11 ARM64 便携版：解压后双击 `tgmsg-web.exe` 即可 |
 
 - 启动后会打开一个控制台窗口并自动打开默认浏览器（默认 `http://127.0.0.1:8765`）；关闭控制台窗口或按 `Ctrl+C` 即停止服务。
 - 配置、登录 session、下载文件和记录保存在 `%APPDATA%\tg-msg-downloader`。
-- 安装版在 Windows「应用和功能」中可正常卸载。
+- 安装版在 Windows「应用和功能」中可正常卸载；安装程序会检查系统架构，x64 与 ARM64 安装包请勿混用。
+- 请根据系统类型选择版本：普通 Intel/AMD 电脑选 `x64`，Windows 11 ARM64 设备选 `arm64`。
 
-### Linux x64
+### Linux（x64 / ARM64）
 
-| 文件 | 说明 |
-|------|------|
-| `tgmsg-web_<版本>_amd64.deb` | Debian/Ubuntu 等一键安装包：双击安装，或执行 `sudo apt install ./tgmsg-web_<版本>_amd64.deb` |
-| `tgmsg-web-<版本>-linux-x64.tar.gz` | 通用便携包：解压后运行 `./install.sh` 一键安装到用户目录（无需 root），或直接执行 `./tgmsg-web` |
+| 架构 | 文件 | 说明 |
+|------|------|------|
+| x64 | `tgmsg-web_<版本>_amd64.deb` | Debian/Ubuntu 等一键安装包：双击安装，或执行 `sudo apt install ./tgmsg-web_<版本>_amd64.deb` |
+| x64 | `tgmsg-web-<版本>-linux-x64.tar.gz` | 通用便携包：解压后运行 `./install.sh` 一键安装到用户目录（无需 root），或直接执行 `./tgmsg-web` |
+| ARM64 | `tgmsg-web_<版本>_arm64.deb` | Debian/Ubuntu ARM64 一键安装包（树莓派 4/5 64 位、ARM 服务器、Apple Silicon 虚拟机等） |
+| ARM64 | `tgmsg-web-<版本>-linux-arm64.tar.gz` | ARM64 通用便携包：解压后运行 `./install.sh` 或直接执行 `./tgmsg-web` |
 
 - `.deb` 安装后提供 `tgmsg-web` 命令和应用菜单项 **TG Message Downloader**。
 - 便携包 `install.sh` 会安装到 `~/.local/share/tgmsg-web`，创建 `~/.local/bin/tgmsg-web` 和应用菜单项，并保留原目录；数据保存在 `${XDG_DATA_HOME:-~/.local/share}/tg-msg-downloader`。
 - 启动后按 `Ctrl+C` 或关闭终端窗口即可停止服务。
+- 需要 glibc 2.35 及以上（Ubuntu 22.04+、Debian 12+ 等）；用 `uname -m` 确认架构：`x86_64` 选 x64，`aarch64` 选 arm64。
 
-> 发布包由 GitHub Actions 在 Windows 与 Ubuntu 22.04 上自动构建并做冒烟测试，详见 `.github/workflows/release.yml`。
+> 发布包由 GitHub Actions 在 `windows-latest`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm` 四个原生架构运行器上自动构建并做冻结构建冒烟测试，详见 `.github/workflows/release.yml`。
 
 ## 从源码运行
 
-要求 Python 3.10+（开发与发布使用 Python 3.12/3.14 测试），前端构建需要 Node.js 20+。
+要求 Python 3.10+（CI 在 x64/ARM64 的 Windows 与 Linux 上使用 Python 3.12 测试，本机另用 Python 3.14 验证），前端构建需要 Node.js 20+。
+
+> **Windows ARM64 源码安装提示**：`cryptg` 官方尚未提供 Windows ARM64 预编译 wheel，`pip install -r requirements.txt` 会用 Rust 从源码编译它，需要本机已安装 Rust 工具链与 MSVC ARM64 生成工具；如果暂时没有 Rust 环境，可使用发布版（发布流程已编译并内置 cryptg），或先跳过 cryptg（`pip install telethon "python-socks[asyncio]" PyYAML tqdm fastapi uvicorn`，此时下载会退回较慢的纯 Python AES 解密）。
 
 ```bash
 git clone https://github.com/atqiyu/tg-msg-downloader.git
@@ -372,8 +380,8 @@ tg-msg-downloader/
 │   ├── windows/          # Inno Setup 安装脚本、便携包脚本、README
 │   └── linux/            # tar.gz / .deb 打包脚本、install.sh、README
 ├── .github/workflows/
-│   ├── ci.yml            # Windows + Linux 测试与前端构建
-│   └── release.yml       # 打 tag 自动构建并发布 GitHub Release
+│   ├── ci.yml            # Windows/Linux × x64/ARM64 测试与前端构建
+│   └── release.yml       # 打 tag 自动构建四个平台并发布 GitHub Release
 ├── tests/                # 单元测试（CLI、元数据、下载流程、Web API、任务、网关）
 ├── config.yaml.example
 ├── requirements.txt / requirements-dev.txt
@@ -402,24 +410,26 @@ npm run build
 cd frontend && npm ci && npm run build && cd ..
 
 # 2. 用 PyInstaller 生成独立可执行目录 dist/pyinstaller/tgmsg-web/
+#    Windows ARM64 需在 ARM64 设备/原生 ARM64 Python 上执行；Linux 同理。
 python packaging/build.py
 
-# 3a. Windows：生成便携 zip；安装 Inno Setup 后同时生成安装程序
+# 3a. Windows：按当前 Python 架构生成便携 zip；安装 Inno Setup 后同时生成安装程序
+#     x64 → *-windows-x64*；ARM64 → *-windows-arm64*（可用 TGMSG_ARCH=x64|arm64 覆盖）
 python packaging/windows/package.py
 
-# 3b. Linux：生成 tar.gz（含 install.sh）和 .deb
+# 3b. Linux：按 uname -m 自动生成 x64 或 arm64 的 tar.gz（含 install.sh）和 .deb
 bash packaging/linux/package.sh
 ```
 
 ### 发布新版本
 
-1. 修改 `tgmsg/__init__.py`、`pyproject.toml`、`frontend/package.json` 中的版本号并提交。
-2. 推送标签：`git tag v0.5.0 && git push origin v0.5.0`。
-3. GitHub Actions 会运行测试、在 Windows 与 Ubuntu 22.04 上构建并对冻结构建做冒烟测试，然后自动创建 GitHub Release，上传：
-   - `tg-msg-downloader-setup-<版本>-windows-x64.exe`（Windows 一键安装程序）
-   - `tgmsg-web-<版本>-windows-x64-portable.zip`（Windows 便携版）
-   - `tgmsg-web_<版本>_amd64.deb`（Linux 一键安装包）
-   - `tgmsg-web-<版本>-linux-x64.tar.gz`（Linux 便携包，内含 `install.sh`）
+1. 修改 `tgmsg/__init__.py`、`pyproject.toml`、`frontend/package.json`（以及 `package-lock.json`）中的版本号并提交。
+2. 推送标签：`git tag v0.5.1 && git push origin v0.5.1`。
+3. GitHub Actions 会运行测试，并在 `windows-latest`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm` 上原生构建、对冻结构建做冒烟测试，然后自动创建 GitHub Release，上传：
+   - `tg-msg-downloader-setup-<版本>-windows-x64.exe` / `...-windows-arm64.exe`（Windows 一键安装程序）
+   - `tgmsg-web-<版本>-windows-x64-portable.zip` / `...-windows-arm64-portable.zip`（Windows 便携版）
+   - `tgmsg-web_<版本>_amd64.deb` / `tgmsg-web_<版本>_arm64.deb`（Linux 一键安装包）
+   - `tgmsg-web-<版本>-linux-x64.tar.gz` / `...-linux-arm64.tar.gz`（Linux 便携包，内含 `install.sh`）
 
 ## 常见问题
 

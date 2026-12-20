@@ -3,6 +3,8 @@ TG Message Downloader (Windows 便携版)
 
 本目录是独立可执行版本，已内置 Python 运行时、Telethon、cryptg 与前端页面，
 无需安装 Python，也无需手动创建虚拟环境或安装依赖。
+请确认下载的版本与系统架构一致（x64 适用于普通 Intel/AMD 电脑，arm64 适用于
+Windows 11 ARM64 设备，如骁龙本）。
 
 使用方法
 --------

@@ -34,9 +34,19 @@ jobs:
       - run: python -m unittest discover -s tests -v
 
   build-windows:
-    name: Build Windows installer & portable
+    name: Build Windows (${{ matrix.arch }})
     needs: test
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+            expected_machine: AMD64
+          - runner: windows-11-arm
+            arch: arm64
+            expected_machine: ARM64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,6 +64,16 @@ jobs:
 
       - name: Install Python dependencies
         run: python -m pip install -r requirements-dev.txt
+
+      - name: Verify build architecture and crypto acceleration
+        shell: pwsh
+        run: |
+          $machine = (python -c "import platform; print(platform.machine())").Trim()
+          Write-Host "Python machine: $machine (expected ${{ matrix.expected_machine }})"
+          if ($machine -ne "${{ matrix.expected_machine }}") {
+            throw "Wrong Python architecture: $machine"
+          }
+          python -c "import platform, cryptg; print('cryptg OK:', platform.machine(), cryptg.__file__)"
 
       - name: Build frontend
         working-directory: frontend
@@ -77,13 +97,13 @@ jobs:
       - name: Smoke-test frozen executable
         shell: pwsh
         run: |
-          $dataDir = Join-Path $env:RUNNER_TEMP "tgmsg-smoke"
+          $dataDir = Join-Path $env:RUNNER_TEMP "tgmsg-smoke-${{ matrix.arch }}"
           $proc = Start-Process -FilePath "dist\pyinstaller\tgmsg-web\tgmsg-web.exe" `
             -ArgumentList "--no-browser", "--data-dir", $dataDir, "--port", "8765", "--strict-port" `
             -PassThru
           try {
             $ok = $false
-            for ($i = 0; $i -lt 40; $i++) {
+            for ($i = 0; $i -lt 60; $i++) {
               try {
                 $health = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/health" -TimeoutSec 2
                 if ($health.ok) { $ok = $true; break }
@@ -94,41 +114,57 @@ jobs:
             if ($page.Content -notmatch "tg-msg-downloader") { throw "Frontend static files missing in frozen build" }
             $status = Invoke-RestMethod -Uri "http://127.0.0.1:8765/api/status" -TimeoutSec 5
             if ($status.version -ne $env:VERSION) { throw "Version mismatch: $($status.version) != $env:VERSION" }
-            Write-Host "Frozen smoke test passed (version $($status.version))"
+            Write-Host "Frozen smoke test passed (${{ matrix.arch }}, version $($status.version))"
           } finally {
             if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
           }
 
-      - name: Install Inno Setup
+      - name: Locate or install Inno Setup
         shell: pwsh
         run: |
-          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
+          $candidates = @(
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
             $installer = Join-Path $env:RUNNER_TEMP "innosetup-6.7.4.exe"
             $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
             Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing
             $proc = Start-Process -FilePath $installer -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-" -Wait -PassThru
             if ($proc.ExitCode -ne 0) { throw "Inno Setup installer exited with $($proc.ExitCode)" }
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
-          if (-not (Test-Path $iscc)) { throw "ISCC.exe not found after installing Inno Setup" }
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "ISCC: $iscc"
 
       - name: Package portable zip and installer
-        run: python packaging/windows/package.py "$env:VERSION" "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+        run: python packaging/windows/package.py "$env:VERSION" "$env:ISCC"
 
       - name: List release assets
         run: Get-ChildItem release | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-release
+          name: windows-${{ matrix.arch }}-release
           path: release/*
           if-no-files-found: error
 
   build-linux:
-    name: Build Linux deb & portable
+    name: Build Linux (${{ matrix.arch }})
     needs: test
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x64
+            expected_machine: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+            expected_machine: aarch64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -149,6 +185,16 @@ jobs:
 
       - name: Install Python dependencies
         run: python -m pip install -r requirements-dev.txt
+
+      - name: Verify build architecture and crypto acceleration
+        run: |
+          MACHINE="$(uname -m)"
+          echo "Machine: ${MACHINE} (expected ${{ matrix.expected_machine }})"
+          if [ "${MACHINE}" != "${{ matrix.expected_machine }}" ]; then
+            echo "Wrong build architecture: ${MACHINE}" >&2
+            exit 1
+          fi
+          python -c "import platform, cryptg; print('cryptg OK:', platform.machine(), cryptg.__file__)"
 
       - name: Build frontend
         working-directory: frontend
@@ -175,13 +221,13 @@ jobs:
           SERVER_PID=$!
           trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
           OK=0
-          for i in $(seq 1 40); do
+          for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:8765/api/health >/dev/null 2>&1; then OK=1; break; fi
             sleep 0.5
           done
           if [ "$OK" != "1" ]; then echo "Frozen executable did not start"; exit 1; fi
           curl -fsS http://127.0.0.1:8765/ | grep -q "tg-msg-downloader"
-          curl -fsS http://127.0.0.1:8765/api/status | python -c "import json,sys; d=json.load(sys.stdin); assert d['version']==sys.argv[1], d; print('Frozen smoke test passed', d['version'])" "$VERSION"
+          curl -fsS http://127.0.0.1:8765/api/status | python -c "import json,sys; d=json.load(sys.stdin); assert d['version']==sys.argv[1], d; print('Frozen smoke test passed (${{ matrix.arch }})', d['version'])" "$VERSION"
           kill $SERVER_PID || true
           wait $SERVER_PID 2>/dev/null || true
 
@@ -193,7 +239,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-release
+          name: linux-${{ matrix.arch }}-release
           path: release/*
           if-no-files-found: error
 
@@ -205,12 +251,9 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: windows-release
+          pattern: "*-release"
           path: release
-      - uses: actions/download-artifact@v4
-        with:
-          name: linux-release
-          path: release
+          merge-multiple: true
       - name: List assets
         run: ls -lh release
       - name: Create release

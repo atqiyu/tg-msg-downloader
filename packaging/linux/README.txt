@@ -1,8 +1,11 @@
-TG Message Downloader (Linux x64)
-=================================
+TG Message Downloader (Linux x64 / ARM64)
+=========================================
 
 本目录是独立可执行版本，已内置 Python 运行时、Telethon、cryptg 与前端页面，
 无需安装 Python，也无需手动创建虚拟环境或安装依赖。
+请确认下载的版本与系统架构一致：x64 适用于 x86_64（amd64）系统，
+arm64 适用于 aarch64/arm64 系统。需要 glibc 2.35 及以上
+（Ubuntu 22.04+ / Debian 12+ 等）。
 
 安装方式一：一键安装脚本（无需 root，推荐）
 ------------------------------------------
@@ -21,9 +24,12 @@ TG Message Downloader (Linux x64)
 
 安装方式三：.deb 包（Debian / Ubuntu 等）
 -----------------------------------------
-下载 tgmsg-web_<版本>_amd64.deb 后双击安装，或执行：
+下载与系统架构匹配的 deb 包（x86_64 选 amd64，aarch64/arm64 选 arm64），
+即 tgmsg-web_<版本>_amd64.deb 或 tgmsg-web_<版本>_arm64.deb，然后双击安装，或执行：
 
-  sudo apt install ./tgmsg-web_<版本>_amd64.deb
+  sudo apt install ./tgmsg-web_<版本>_<架构>.deb
+
+使用 `uname -m` 可以查看当前架构。
 
 启动与停止
 ----------
