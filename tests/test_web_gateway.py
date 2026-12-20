@@ -158,7 +158,7 @@ def make_dialog(entity, archived=False, unread=0):
     )
 
 
-def make_message(message_id, text, media=None):
+def make_message(message_id, text, media=None, grouped_id=None):
     return SimpleNamespace(
         id=message_id,
         date=DT,
@@ -171,7 +171,7 @@ def make_message(message_id, text, media=None):
         views=message_id * 10,
         forwards=None,
         replies=None,
-        grouped_id=None,
+        grouped_id=grouped_id,
         reply_to_msg_id=None,
     )
 
@@ -772,6 +772,174 @@ class GatewayMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(client.download_file_calls), 1)
             self.assertIsNone(await gateway.get_message_thumbnail(chat_id, 105))
             self.assertEqual(len(client.download_file_calls), 1)
+
+
+class GatewayAlbumPaginationTests(unittest.IsolatedAsyncioTestCase):
+    def _gateway(self, tmp, messages):
+        settings = make_settings(tmp, {"api_id": 1, "api_hash": "hash-123456"})
+        created = []
+
+        def factory(cfg):
+            client = FakeAuthClient(cfg, authorized=True)
+            client.messages = messages
+            created.append(client)
+            return client
+
+        gateway = TelegramGateway(settings, client_factory=factory)
+        return gateway, created
+
+    async def test_grouped_id_is_serialized_as_string(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grouped_id = 1234567890123456789
+            gateway, _ = self._gateway(
+                tmp,
+                [
+                    make_message(102, "album caption", grouped_id=grouped_id),
+                    make_message(101, "solo"),
+                ],
+            )
+            result = await gateway.list_messages("-1001234567890", limit=10)
+            self.assertEqual(result["items"][0]["grouped_id"], str(grouped_id))
+            self.assertIsNone(result["items"][1]["grouped_id"])
+
+    async def test_pagination_does_not_split_album(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            messages = [
+                make_message(110, "top"),
+                make_message(109, "solo"),
+                make_message(108, "photo 1", grouped_id=700),
+                make_message(107, "photo 2", grouped_id=700),
+                make_message(106, "album caption", grouped_id=700),
+                make_message(105, "after"),
+                make_message(104, "after 2"),
+                make_message(103, "after 3"),
+            ]
+            gateway, _ = self._gateway(tmp, messages)
+            chat_id = "-1001234567890"
+
+            page = await gateway.list_messages(chat_id, limit=2)
+            self.assertEqual([m["id"] for m in page["items"]], [110, 109])
+            self.assertTrue(page["has_more"])
+            self.assertEqual(page["next_offset_id"], 109)
+
+            page = await gateway.list_messages(
+                chat_id, offset_id=page["next_offset_id"], limit=2
+            )
+            self.assertEqual([m["id"] for m in page["items"]], [108, 107, 106])
+            self.assertTrue(
+                all(m["grouped_id"] == "700" for m in page["items"])
+            )
+            self.assertTrue(page["has_more"])
+            self.assertEqual(page["next_offset_id"], 106)
+
+            page = await gateway.list_messages(
+                chat_id, offset_id=page["next_offset_id"], limit=2
+            )
+            self.assertEqual([m["id"] for m in page["items"]], [105, 104])
+            self.assertTrue(page["has_more"])
+            self.assertEqual(page["next_offset_id"], 104)
+
+            page = await gateway.list_messages(
+                chat_id, offset_id=page["next_offset_id"], limit=2
+            )
+            self.assertEqual([m["id"] for m in page["items"]], [103])
+            self.assertFalse(page["has_more"])
+            self.assertIsNone(page["next_offset_id"])
+
+    async def test_pagination_extends_large_album_beyond_first_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grouped_id = 800
+            messages = [
+                make_message(mid, f"item {mid}", grouped_id=grouped_id)
+                for mid in range(210, 205, -1)
+            ] + [
+                make_message(205, "older"),
+                make_message(204, "older 2"),
+            ]
+            gateway, _ = self._gateway(tmp, messages)
+            chat_id = "-1001234567890"
+
+            page = await gateway.list_messages(chat_id, limit=2)
+            self.assertEqual(
+                [m["id"] for m in page["items"]],
+                [210, 209, 208, 207, 206],
+            )
+            self.assertTrue(page["has_more"])
+            self.assertEqual(page["next_offset_id"], 206)
+
+            older = await gateway.list_messages(
+                chat_id, offset_id=page["next_offset_id"], limit=2
+            )
+            self.assertEqual([m["id"] for m in older["items"]], [205, 204])
+            self.assertFalse(older["has_more"])
+            self.assertIsNone(older["next_offset_id"])
+
+    async def test_album_at_history_end_has_no_more(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            grouped_id = 900
+            messages = [
+                make_message(mid, f"item {mid}", grouped_id=grouped_id)
+                for mid in range(309, 306, -1)
+            ]
+            gateway, _ = self._gateway(tmp, messages)
+            page = await gateway.list_messages("-1001234567890", limit=2)
+            self.assertEqual([m["id"] for m in page["items"]], [309, 308, 307])
+            self.assertFalse(page["has_more"])
+            self.assertIsNone(page["next_offset_id"])
+
+    async def test_pagination_never_splits_groups_for_any_page_size(self):
+        gids = {}
+        for mid in range(120, 100, -1):
+            if mid in (120, 119, 118):
+                gids[mid] = 501
+            elif mid in (115, 114):
+                gids[mid] = 502
+            elif mid in (110, 109, 108, 107, 106, 105):
+                gids[mid] = 503
+            else:
+                gids[mid] = None
+        messages = [
+            make_message(mid, f"message {mid}", grouped_id=gids[mid])
+            for mid in range(120, 100, -1)
+        ]
+
+        for limit in (1, 2, 3, 4, 5, 7, 20):
+            with self.subTest(limit=limit):
+                with tempfile.TemporaryDirectory() as tmp:
+                    gateway, _ = self._gateway(tmp, messages)
+                    chat_id = "-1001234567890"
+                    offset_id = 0
+                    seen = []
+                    pages = 0
+                    while True:
+                        page = await gateway.list_messages(
+                            chat_id, offset_id=offset_id, limit=limit
+                        )
+                        ids = [m["id"] for m in page["items"]]
+                        self.assertTrue(ids)
+                        # 出现在某页的相册必须是完整的一组
+                        in_page = {}
+                        for item in page["items"]:
+                            if item["grouped_id"] is not None:
+                                in_page.setdefault(item["grouped_id"], []).append(
+                                    item["id"]
+                                )
+                        for grouped_id, member_ids in in_page.items():
+                            expected = [
+                                mid
+                                for mid in range(120, 100, -1)
+                                if str(gids[mid]) == grouped_id
+                            ]
+                            self.assertEqual(member_ids, expected)
+                        seen.extend(ids)
+                        pages += 1
+                        self.assertLess(pages, 100)
+                        if not page["has_more"]:
+                            self.assertIsNone(page["next_offset_id"])
+                            break
+                        self.assertEqual(page["next_offset_id"], ids[-1])
+                        offset_id = page["next_offset_id"]
+                    self.assertEqual(seen, list(range(120, 100, -1)))
 
 
 class GatewayDownloadTests(unittest.IsolatedAsyncioTestCase):

@@ -21,6 +21,8 @@ interface DownloadOptionsDialogProps {
   chatId: string | number;
   chatTitle: string;
   message: MessageItem | null;
+  defaultAlbum?: boolean;
+  albumSize?: number;
 }
 
 export function DownloadOptionsDialog({
@@ -29,6 +31,8 @@ export function DownloadOptionsDialog({
   chatId,
   chatTitle,
   message,
+  defaultAlbum = false,
+  albumSize,
 }: DownloadOptionsDialogProps) {
   const { submitDownload, status } = useApp();
   const navigate = useNavigate();
@@ -40,19 +44,20 @@ export function DownloadOptionsDialog({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const hasAlbum = Boolean(message?.grouped_id);
+
   useEffect(() => {
     if (!open) return;
     setQuality("");
-    setAlbum(false);
+    setAlbum(Boolean(defaultAlbum && hasAlbum));
     setComments(false);
     setNoMedia(false);
     setCommentsLimit("");
     setSubmitting(false);
     setError(null);
-  }, [open, message?.id]);
+  }, [open, message?.id, defaultAlbum, hasAlbum]);
 
   const isVideo = message?.media_type === "video" || message?.media_type === "video_note";
-  const hasAlbum = Boolean(message?.grouped_id);
   const hasComments = Boolean(message?.comments_enabled);
 
   const handleSubmit = async (event: FormEvent) => {
@@ -91,8 +96,10 @@ export function DownloadOptionsDialog({
     <Modal
       open={open}
       onClose={() => !submitting && onClose()}
-      title="下载这条消息"
-      subtitle={`${chatTitle} · 消息 ${message?.id ?? ""}`}
+      title={album && hasAlbum ? "下载这个相册" : "下载这条消息"}
+      subtitle={`${chatTitle} · ${
+        albumSize && albumSize > 1 ? `相册共 ${albumSize} 项 · ` : ""
+      }消息 ${message?.id ?? ""}`}
       size="md"
       footer={
         <>

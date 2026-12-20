@@ -84,6 +84,9 @@ _STALE_FILE_REF_ERRORS = (
     errors.FilerefUpgradeNeededError,
 )
 
+# 相册（媒体组）最多 10 条消息；页尾落在相册中间时按小批次向前补全。
+_ALBUM_FETCH_BATCH = 10
+
 
 def is_connection_error(exc: BaseException) -> bool:
     """仅把真正的网络/连接错误归类为连接失败，避免误伤本地文件错误。"""
@@ -853,6 +856,24 @@ class TelegramGateway:
             "include_archived": include_archived,
         }
 
+    async def _fetch_history(
+        self, client, entity, *, limit: int, offset_id: int = 0
+    ) -> List[Any]:
+        try:
+            fetched = await client.get_messages(
+                entity, limit=limit, offset_id=offset_id
+            )
+        except Exception as exc:  # noqa: BLE001
+            if is_connection_error(exc):
+                await self._reset_client()
+                raise GatewayError(friendly_connection_error(exc)) from exc
+            raise GatewayError(f"读取消息失败: {exc}") from exc
+        return [
+            msg
+            for msg in (fetched or [])
+            if msg is not None and not isinstance(msg, types.MessageEmpty)
+        ]
+
     async def list_messages(
         self, chat_id: str, *, offset_id: int = 0, limit: int = 20
     ) -> Dict[str, Any]:
@@ -880,23 +901,42 @@ class TelegramGateway:
                     raise GatewayError(f"获取聊天失败: {exc}") from exc
         self._remember_entity(entity, chat_id)
 
-        try:
-            fetched = await client.get_messages(
-                entity, limit=limit + 1, offset_id=offset_id
-            )
-        except Exception as exc:  # noqa: BLE001
-            if is_connection_error(exc):
-                await self._reset_client()
-                raise GatewayError(friendly_connection_error(exc)) from exc
-            raise GatewayError(f"读取消息失败: {exc}") from exc
+        batch = await self._fetch_history(
+            client, entity, limit=limit + 1, offset_id=offset_id
+        )
+        items = batch[:limit]
+        pending = batch[limit:]
+        no_more = len(batch) < limit + 1
 
-        valid = [
-            msg
-            for msg in (fetched or [])
-            if msg is not None and not isinstance(msg, types.MessageEmpty)
-        ]
-        has_more = len(valid) > limit
-        items = valid[:limit]
+        # Telegram 相册（媒体组）的消息共享 grouped_id，且消息 ID 连续。
+        # 如果页尾落在相册中间，继续向更早的消息补全同一组，避免分页把相册拆开。
+        if items:
+            boundary_group = getattr(items[-1], "grouped_id", None)
+            if boundary_group is not None:
+                while True:
+                    while (
+                        pending
+                        and getattr(pending[0], "grouped_id", None)
+                        == boundary_group
+                    ):
+                        items.append(pending.pop(0))
+                    if pending or no_more:
+                        break
+                    cursor = items[-1].id
+                    extra = await self._fetch_history(
+                        client,
+                        entity,
+                        limit=_ALBUM_FETCH_BATCH,
+                        offset_id=cursor,
+                    )
+                    if not extra:
+                        no_more = True
+                        break
+                    pending = extra
+                    if len(extra) < _ALBUM_FETCH_BATCH:
+                        no_more = True
+
+        has_more = bool(pending) or not no_more
         next_offset_id = items[-1].id if (items and has_more) else None
         chat_key = entity_cache_key(entity, chat_id)
         for msg in items:

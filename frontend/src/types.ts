@@ -95,7 +95,7 @@ export interface MessageItem {
   thumbnail_version: string | null;
   text: string;
   sender: string;
-  grouped_id: number | null;
+  grouped_id: string | null;
   views: number | null;
   forwards: number | null;
   reply_to_msg_id: number | null;

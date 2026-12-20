@@ -132,6 +132,7 @@ def serialize_message_summary(message, entity=None) -> Dict[str, Any]:
     has_media = media is not None and kind not in ("text",)
     has_thumbnail, thumbnail_version = thumbnail_meta(message)
     replies = getattr(message, "replies", None)
+    grouped_id = getattr(message, "grouped_id", None)
     return {
         "id": getattr(message, "id", 0),
         "date": to_local_iso(getattr(message, "date", None)),
@@ -144,7 +145,7 @@ def serialize_message_summary(message, entity=None) -> Dict[str, Any]:
         ),
         "text": preview,
         "sender": _sender_name(message),
-        "grouped_id": getattr(message, "grouped_id", None),
+        "grouped_id": str(grouped_id) if grouped_id is not None else None,
         "views": getattr(message, "views", None),
         "forwards": getattr(message, "forwards", None),
         "reply_to_msg_id": getattr(message, "reply_to_msg_id", None),

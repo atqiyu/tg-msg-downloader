@@ -34,44 +34,271 @@ import { ChatTypeIcon } from "./ChatsPage";
 import { ChatAvatar } from "../components/ChatAvatar";
 import { DownloadOptionsDialog } from "../components/DownloadOptionsDialog";
 import { MessageThumbnail } from "../components/MessageThumbnail";
+import { albumItems, groupMessages, type MessageGroup } from "../grouping";
 
-function MediaKindIcon({ type }: { type: string }) {
+function MediaKindIcon({ type, size = 12 }: { type: string; size?: number }) {
   switch (type) {
     case "photo":
-      return <ImageIcon size={12} />;
+      return <ImageIcon size={size} />;
     case "video":
     case "video_note":
     case "story":
-      return <Film size={12} />;
+      return <Film size={size} />;
     case "audio":
-      return <Music size={12} />;
+      return <Music size={size} />;
     case "voice":
-      return <Mic size={12} />;
+      return <Mic size={size} />;
     case "sticker":
     case "gif":
-      return <Smile size={12} />;
+      return <Smile size={size} />;
     case "document":
-      return <FileText size={12} />;
+      return <FileText size={size} />;
     case "webpage":
-      return <Link2 size={12} />;
+      return <Link2 size={size} />;
     case "contact":
-      return <Contact size={12} />;
+      return <Contact size={size} />;
     case "location":
-      return <MapPin size={12} />;
+      return <MapPin size={size} />;
     case "game":
-      return <Gamepad2 size={12} />;
+      return <Gamepad2 size={size} />;
     case "poll":
     case "dice":
-      return <CircleDot size={12} />;
+      return <CircleDot size={size} />;
     case "video_note_alt":
-      return <PlayCircle size={12} />;
+      return <PlayCircle size={size} />;
     default:
-      return <MessageCircle size={12} />;
+      return <MessageCircle size={size} />;
   }
 }
 
 interface LocationState {
   chat?: ChatItem;
+}
+
+interface SelectOptions {
+  albumByDefault?: boolean;
+  albumSize?: number;
+}
+
+type SelectMessage = (message: MessageItem, options?: SelectOptions) => void;
+
+function MessageCard({
+  message,
+  chatId,
+  onSelect,
+}: {
+  message: MessageItem;
+  chatId: string | number;
+  onSelect: SelectMessage;
+}) {
+  return (
+    <article className="message-card">
+      <div className="message-date-col">
+        <div className="msg-date">{formatShortDate(message.date)}</div>
+        <div className="msg-time">{formatTime(message.date)}</div>
+      </div>
+      <div className="message-main">
+        <div className="message-top">
+          <span className={`media-badge media-${message.media_type}`}>
+            <MediaKindIcon type={message.media_type} />
+            {message.media_label}
+          </span>
+          {message.grouped_id && (
+            <span className="mini-badge">
+              <Images size={11} />
+              相册
+            </span>
+          )}
+          {message.comments_enabled && (
+            <span className="mini-badge">
+              <MessageSquareText size={11} />
+              有评论
+            </span>
+          )}
+          <span className="message-sender">{message.sender || "未知发送者"}</span>
+          <span className="message-id">#{message.id}</span>
+        </div>
+        <div
+          className={`message-content ${message.has_thumbnail ? "has-thumb" : ""}`}
+        >
+          {message.has_thumbnail && (
+            <MessageThumbnail
+              chatId={chatId}
+              message={message}
+              onClick={() => onSelect(message)}
+            />
+          )}
+          {(message.text || !message.has_thumbnail) && (
+            <div className={`message-text ${message.text ? "" : "muted"}`}>
+              {message.text || "（无文本内容）"}
+            </div>
+          )}
+        </div>
+        <div className="message-foot">
+          <div className="message-stats">
+            {message.views !== null && message.views !== undefined && (
+              <span>
+                <Eye size={13} />
+                {message.views}
+              </span>
+            )}
+            {message.forwards !== null &&
+              message.forwards !== undefined &&
+              message.forwards > 0 && (
+                <span>
+                  <Forward size={13} />
+                  {message.forwards}
+                </span>
+              )}
+            {message.reply_to_msg_id && (
+              <span>
+                <Reply size={13} />
+                回复 #{message.reply_to_msg_id}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary-soft"
+            onClick={() => onSelect(message)}
+          >
+            <Download size={14} />
+            下载
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+function AlbumCard({
+  group,
+  chatId,
+  onSelect,
+}: {
+  group: MessageGroup;
+  chatId: string | number;
+  onSelect: SelectMessage;
+}) {
+  const messages = albumItems(group.messages);
+  const newest = group.messages[0] ?? messages[messages.length - 1];
+  const caption = messages
+    .map((message) => message.text)
+    .filter(Boolean)
+    .join("\n\n");
+  const sender = messages.find((message) => message.sender)?.sender || "";
+  const minId = messages[0].id;
+  const maxId = messages[messages.length - 1].id;
+  const views =
+    group.messages.find(
+      (message) => message.views !== null && message.views !== undefined,
+    )?.views ?? null;
+  const forwards = group.messages.reduce<number | null>((max, message) => {
+    if (message.forwards === null || message.forwards === undefined) {
+      return max;
+    }
+    return max === null ? message.forwards : Math.max(max, message.forwards);
+  }, null);
+  const replyTo =
+    group.messages.find((message) => message.reply_to_msg_id)?.reply_to_msg_id ??
+    null;
+  const commentsEnabled = group.messages.some(
+    (message) => message.comments_enabled,
+  );
+  const downloadTarget = messages.find((message) => message.text) ?? messages[0];
+  const columns = messages.length === 2 || messages.length === 4 ? 2 : 3;
+  const idLabel = minId === maxId ? `#${minId}` : `#${minId}–#${maxId}`;
+
+  return (
+    <article className="message-card message-album-card">
+      <div className="message-date-col">
+        <div className="msg-date">{formatShortDate(newest.date)}</div>
+        <div className="msg-time">{formatTime(newest.date)}</div>
+      </div>
+      <div className="message-main">
+        <div className="message-top">
+          <span className="media-badge media-album">
+            <Images size={12} />
+            相册 · {messages.length} 项
+          </span>
+          {commentsEnabled && (
+            <span className="mini-badge">
+              <MessageSquareText size={11} />
+              有评论
+            </span>
+          )}
+          <span className="message-sender">{sender || "未知发送者"}</span>
+          <span className="message-id">{idLabel}</span>
+        </div>
+        <div className={`album-grid cols-${columns}`}>
+          {messages.map((message) =>
+            message.has_thumbnail ? (
+              <MessageThumbnail
+                key={message.id}
+                chatId={chatId}
+                message={message}
+                onClick={() =>
+                  onSelect(message, { albumSize: messages.length })
+                }
+              />
+            ) : (
+              <button
+                key={message.id}
+                type="button"
+                className="message-thumb message-thumb-btn is-fallback"
+                title="打开下载选项"
+                aria-label={`下载消息 ${message.id} 的${message.media_label}`}
+                onClick={() =>
+                  onSelect(message, { albumSize: messages.length })
+                }
+              >
+                <div className="message-thumb-fallback">
+                  <MediaKindIcon type={message.media_type} size={22} />
+                  <span>{message.media_label}</span>
+                </div>
+              </button>
+            ),
+          )}
+        </div>
+        {caption && <div className="message-text album-caption">{caption}</div>}
+        <div className="message-foot">
+          <div className="message-stats">
+            {views !== null && views !== undefined && (
+              <span>
+                <Eye size={13} />
+                {views}
+              </span>
+            )}
+            {forwards !== null && forwards !== undefined && forwards > 0 && (
+              <span>
+                <Forward size={13} />
+                {forwards}
+              </span>
+            )}
+            {replyTo && (
+              <span>
+                <Reply size={13} />
+                回复 #{replyTo}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm btn-primary-soft"
+            onClick={() =>
+              onSelect(downloadTarget, {
+                albumByDefault: true,
+                albumSize: messages.length,
+              })
+            }
+          >
+            <Download size={14} />
+            下载相册
+          </button>
+        </div>
+      </div>
+    </article>
+  );
 }
 
 function ChatMessagesView({
@@ -88,7 +315,11 @@ function ChatMessagesView({
   const [data, setData] = useState<MessagesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [selected, setSelected] = useState<MessageItem | null>(null);
+  const [selected, setSelected] = useState<{
+    message: MessageItem;
+    albumByDefault: boolean;
+    albumSize?: number;
+  } | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const requestSeq = useRef(0);
   const listTopRef = useRef<HTMLDivElement | null>(null);
@@ -156,7 +387,17 @@ function ChatMessagesView({
       : null);
 
   const items = data?.items ?? [];
+  const groups = groupMessages(items);
+  const albumCount = groups.filter((group) => group.messages.length > 1).length;
   const chatTitle = chatInfo?.title || `聊天 ${chatId}`;
+
+  const handleSelect = (message: MessageItem, options?: SelectOptions) => {
+    setSelected({
+      message,
+      albumByDefault: Boolean(options?.albumByDefault),
+      albumSize: options?.albumSize,
+    });
+  };
 
   return (
     <div className="page">
@@ -232,14 +473,18 @@ function ChatMessagesView({
         <div>
           {data && !error ? (
             <>
-              第 <strong>{cursorIndex + 1}</strong> 页 · 当前显示 <strong>{items.length}</strong> 条
+              第 <strong>{cursorIndex + 1}</strong> 页 · 当前显示{" "}
+              <strong>{items.length}</strong> 条消息
+              {albumCount > 0 ? ` · 含 ${albumCount} 个相册` : ""}
               {data.has_more ? " · 还有更早的消息" : " · 已到达最早消息"}
             </>
           ) : (
             "按时间倒序，最新消息在前"
           )}
         </div>
-        <div className="summary-page">点击任意消息右侧「下载」可选择画质、相册与评论</div>
+        <div className="summary-page">
+          相册消息已合并显示，点击缩略图或「下载」可选择画质、相册与评论
+        </div>
       </div>
 
       {error && (
@@ -287,84 +532,23 @@ function ChatMessagesView({
         </div>
       ) : (
         <div className={`message-list ${loading ? "is-loading" : ""}`}>
-          {items.map((message) => (
-            <article className="message-card" key={message.id}>
-              <div className="message-date-col">
-                <div className="msg-date">{formatShortDate(message.date)}</div>
-                <div className="msg-time">{formatTime(message.date)}</div>
-              </div>
-              <div className="message-main">
-                <div className="message-top">
-                  <span className={`media-badge media-${message.media_type}`}>
-                    <MediaKindIcon type={message.media_type} />
-                    {message.media_label}
-                  </span>
-                  {message.grouped_id && (
-                    <span className="mini-badge">
-                      <Images size={11} />
-                      相册
-                    </span>
-                  )}
-                  {message.comments_enabled && (
-                    <span className="mini-badge">
-                      <MessageSquareText size={11} />
-                      有评论
-                    </span>
-                  )}
-                  <span className="message-sender">{message.sender || "未知发送者"}</span>
-                  <span className="message-id">#{message.id}</span>
-                </div>
-                <div
-                  className={`message-content ${message.has_thumbnail ? "has-thumb" : ""}`}
-                >
-                  {message.has_thumbnail && (
-                    <MessageThumbnail
-                      chatId={chatInfo?.id ?? chatId}
-                      message={message}
-                      onClick={() => setSelected(message)}
-                    />
-                  )}
-                  {(message.text || !message.has_thumbnail) && (
-                    <div className={`message-text ${message.text ? "" : "muted"}`}>
-                      {message.text || "（无文本内容）"}
-                    </div>
-                  )}
-                </div>
-                <div className="message-foot">
-                  <div className="message-stats">
-                    {message.views !== null && message.views !== undefined && (
-                      <span>
-                        <Eye size={13} />
-                        {message.views}
-                      </span>
-                    )}
-                    {message.forwards !== null &&
-                      message.forwards !== undefined &&
-                      message.forwards > 0 && (
-                        <span>
-                          <Forward size={13} />
-                          {message.forwards}
-                        </span>
-                      )}
-                    {message.reply_to_msg_id && (
-                      <span>
-                        <Reply size={13} />
-                        回复 #{message.reply_to_msg_id}
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary-soft"
-                    onClick={() => setSelected(message)}
-                  >
-                    <Download size={14} />
-                    下载
-                  </button>
-                </div>
-              </div>
-            </article>
-          ))}
+          {groups.map((group) =>
+            group.messages.length > 1 ? (
+              <AlbumCard
+                key={group.key}
+                group={group}
+                chatId={chatInfo?.id ?? chatId}
+                onSelect={handleSelect}
+              />
+            ) : (
+              <MessageCard
+                key={group.key}
+                message={group.messages[0]}
+                chatId={chatInfo?.id ?? chatId}
+                onSelect={handleSelect}
+              />
+            ),
+          )}
         </div>
       )}
 
@@ -397,7 +581,9 @@ function ChatMessagesView({
         onClose={() => setSelected(null)}
         chatId={chatInfo?.id ?? chatId}
         chatTitle={chatTitle}
-        message={selected}
+        message={selected?.message ?? null}
+        defaultAlbum={selected?.albumByDefault}
+        albumSize={selected?.albumSize}
       />
     </div>
   );
