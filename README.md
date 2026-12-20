@@ -443,7 +443,7 @@ bash packaging/linux/package.sh
 ### 发布新版本
 
 1. 修改 `tgmsg/__init__.py`、`pyproject.toml`、`frontend/package.json`（以及 `package-lock.json`）中的版本号并提交。
-2. 推送标签：`git tag v0.8.0 && git push origin v0.8.0`。
+2. 推送标签：`git tag v0.8.1 && git push origin v0.8.1`。
 3. GitHub Actions 会运行测试，并在 `windows-latest`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm` 上原生构建、对冻结构建做冒烟测试，然后自动创建 GitHub Release，上传：
    - `tg-msg-downloader-setup-<版本>-windows-x64.exe` / `...-windows-arm64.exe`（Windows 一键安装程序）
    - `tgmsg-web-<版本>-windows-x64-portable.zip` / `...-windows-arm64-portable.zip`（Windows 便携版）

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tg-msg-downloader"
-version = "0.8.0"
+version = "0.8.1"
 description = "Download a specific Telegram message (text, metadata, media, album, comments) with Telethon — CLI and local WebUI"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -997,12 +997,36 @@ class ParseJumpDateTests(unittest.TestCase):
             parse_jump_date("2026-01-02T03:04:05+08:00"),
             datetime(2026, 1, 1, 19, 4, 5, tzinfo=timezone.utc),
         )
+        self.assertEqual(
+            parse_jump_date("2026-01-01T12:30:45.123Z"),
+            datetime(2026, 1, 1, 12, 30, 45, 123000, tzinfo=timezone.utc),
+        )
+        self.assertEqual(
+            parse_jump_date("2026-01-01T12:30:00.000+08:00"),
+            datetime(2026, 1, 1, 4, 30, 0, tzinfo=timezone.utc),
+        )
         naive = datetime(2026, 1, 2, 3, 4, 5).astimezone().astimezone(timezone.utc)
         self.assertEqual(parse_jump_date("2026/01/02 03:04:05"), naive)
         self.assertEqual(parse_jump_date("2026.01.02 03:04:05"), naive)
+        fractional_naive = (
+            datetime(2026, 1, 2, 3, 4, 5, 123000)
+            .astimezone()
+            .astimezone(timezone.utc)
+        )
+        self.assertEqual(
+            parse_jump_date("2026.01.02 03:04:05.123"), fractional_naive
+        )
 
     def test_invalid_date_raises(self):
-        for value in ("", "hello", "2026-13-01", "2026-02-30 10:00", "20260102"):
+        for value in (
+            "",
+            "hello",
+            "2026-13-01",
+            "2026-02-30 10:00",
+            "20260102",
+            "2026-01-01T12:30:45.1234567Z",
+            "9999-12-31T23:59:59-23:59",
+        ):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     parse_jump_date(value)
@@ -1136,6 +1160,31 @@ class GatewayMessageContextTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(below["anchor_id"], 100)
             self.assertEqual(below["anchor_source"], "nearby")
             self.assertFalse(below["anchor_found"])
+
+            # 超出 Telegram int32 范围的消息 ID 不抛 502，而是定位到最新附近
+            huge = await gateway.get_messages_around(
+                "-1001234567890", message_id=999_999_999_999, limit=1
+            )
+            self.assertEqual(huge["anchor_id"], 103)
+            self.assertEqual(huge["anchor_source"], "nearby")
+            self.assertFalse(huge["anchor_found"])
+            self.assertEqual(huge["requested_message_id"], 999_999_999_999)
+
+            # int32 上限的缺失 ID 回退不会在 message_id + 1 溢出
+            max_id = await gateway.get_messages_around(
+                "-1001234567890", message_id=2**31 - 1, limit=1
+            )
+            self.assertEqual(max_id["anchor_id"], 103)
+            self.assertEqual(max_id["anchor_source"], "nearby")
+
+            with self.assertRaises(ValueError):
+                await gateway.list_messages(
+                    "-1001234567890", offset_id=2**31, limit=1
+                )
+            with self.assertRaises(ValueError):
+                await gateway.list_messages_newer(
+                    "-1001234567890", after_id=2**31, limit=1
+                )
 
             with self.assertRaises(ValueError):
                 await gateway.get_messages_around("-1001234567890", limit=2)
@@ -1342,6 +1391,37 @@ class GatewaySessionRecoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("本地会话数据库被占用", str(ctx.exception))
             self.assertEqual(calls["count"], 4)
             await gateway.close()
+
+    async def test_disconnect_timeout_cancels_coro_before_closing_session(self):
+        class FakeSession:
+            def __init__(self):
+                self.closed = 0
+
+            def close(self):
+                self.closed += 1
+
+        class HangingClient:
+            def __init__(self):
+                self.session = FakeSession()
+                self.cancelled = False
+                self.disconnect_calls = 0
+
+            async def _disconnect_coro(self):
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    self.cancelled = True
+                    raise
+
+            async def disconnect(self):
+                self.disconnect_calls += 1
+                await self._disconnect_coro()
+
+        client = HangingClient()
+        await TelegramGateway._disconnect_client_safely(client, timeout=0.05)
+        self.assertTrue(client.cancelled)
+        self.assertEqual(client.disconnect_calls, 0)
+        self.assertEqual(client.session.closed, 1)
 
     async def test_login_self_heals_when_sign_in_hits_locked_session(self):
         with tempfile.TemporaryDirectory() as tmp:

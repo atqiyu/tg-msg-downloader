@@ -9,12 +9,14 @@ interface MessageThumbnailProps {
   chatId: string | number;
   message: MessageItem;
   onClick?: () => void;
+  dataMessageId?: number;
 }
 
 export function MessageThumbnail({
   chatId,
   message,
   onClick,
+  dataMessageId,
 }: MessageThumbnailProps) {
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   if (!message.has_thumbnail) return null;
@@ -52,6 +54,7 @@ export function MessageThumbnail({
       <button
         type="button"
         className={`${className} message-thumb-btn`}
+        data-message-id={dataMessageId}
         onClick={onClick}
         title="打开下载选项"
         aria-label={`下载消息 ${message.id} 的${message.media_label}`}
@@ -60,5 +63,9 @@ export function MessageThumbnail({
       </button>
     );
   }
-  return <div className={className}>{content}</div>;
+  return (
+    <div className={className} data-message-id={dataMessageId}>
+      {content}
+    </div>
+  );
 }

@@ -141,48 +141,68 @@ function looksLikeMessageLink(raw: string): boolean {
 function parseDateInput(raw: string): Date | null {
   const text = raw.trim();
   const match = text.match(
-    /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/,
+    /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/i,
   );
-  if (match) {
-    const year = Number(match[1]);
-    const month = Number(match[2]);
-    const day = Number(match[3]);
-    const hour = match[4] ? Number(match[4]) : 0;
-    const minute = match[5] ? Number(match[5]) : 0;
-    const second = match[6] ? Number(match[6]) : 0;
-    if (
-      month < 1 ||
-      month > 12 ||
-      day < 1 ||
-      day > 31 ||
-      hour > 23 ||
-      minute > 59 ||
-      second > 59
-    ) {
-      return null;
-    }
-    const parsed = new Date(year, month - 1, day, hour, minute, second, 0);
-    if (
-      parsed.getFullYear() !== year ||
-      parsed.getMonth() !== month - 1 ||
-      parsed.getDate() !== day
-    ) {
-      return null;
-    }
-    return parsed;
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = match[4] ? Number(match[4]) : 0;
+  const minute = match[5] ? Number(match[5]) : 0;
+  const second = match[6] ? Number(match[6]) : 0;
+  const fraction = match[7] || "";
+  const millisecond = fraction ? Number((fraction + "000").slice(0, 3)) : 0;
+  const timezone = match[8] || "";
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
   }
-  if (/^\d{4}-\d{2}-\d{2}T/.test(text)) {
-    const parsed = new Date(text);
-    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  const normalizedLocal = new Date(
+    year,
+    month - 1,
+    day,
+    hour,
+    minute,
+    second,
+    millisecond,
+  );
+  if (
+    normalizedLocal.getFullYear() !== year ||
+    normalizedLocal.getMonth() !== month - 1 ||
+    normalizedLocal.getDate() !== day
+  ) {
+    return null;
   }
-  return null;
+  if (!timezone) return normalizedLocal;
+  if (timezone.toUpperCase() !== "Z") {
+    const digits = timezone.slice(1).replace(":", "");
+    const offsetHours = Number(digits.slice(0, 2));
+    const offsetMinutes = Number(digits.slice(2, 4) || "0");
+    if (offsetHours > 23 || offsetMinutes > 59) return null;
+  }
+  const pad = (value: number, length = 2) => String(value).padStart(length, "0");
+  const zone =
+    timezone.toUpperCase() === "Z"
+      ? "Z"
+      : timezone.replace(/^([+-]\d{2})(\d{2})$/, "$1:$2");
+  const iso = `${pad(year, 4)}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}${fraction ? `.${fraction}` : ""}${zone}`;
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
 }
 
 function updateUrlForAnchor(chatId: string, query: AnchorQuery | null): void {
   if (typeof window === "undefined") return;
   const base = `/chats/${encodeURIComponent(chatId)}`;
+  const historyState = window.history.state ?? null;
   if (!query) {
-    window.history.replaceState(null, "", base);
+    window.history.replaceState(historyState, "", base);
     return;
   }
   const params = new URLSearchParams();
@@ -193,7 +213,11 @@ function updateUrlForAnchor(chatId: string, query: AnchorQuery | null): void {
     params.set("date", query.date);
   }
   const search = params.toString();
-  window.history.replaceState(null, "", search ? `${base}?${search}` : base);
+  window.history.replaceState(
+    historyState,
+    "",
+    search ? `${base}?${search}` : base,
+  );
 }
 
 function MessageCard({
@@ -211,6 +235,7 @@ function MessageCard({
     <article
       className={`message-card ${focused ? "is-focused" : ""}`}
       data-message-ids={String(message.id)}
+      data-message-id={message.id}
     >
       <div className="message-date-col">
         <div className="msg-date">{formatShortDate(message.date)}</div>
@@ -361,6 +386,7 @@ function AlbumCard({
                 key={message.id}
                 chatId={chatId}
                 message={message}
+                dataMessageId={message.id}
                 onClick={() =>
                   onSelect(message, {
                     albumByDefault: true,
@@ -373,6 +399,7 @@ function AlbumCard({
                 key={message.id}
                 type="button"
                 className="message-thumb message-thumb-btn is-fallback"
+                data-message-id={message.id}
                 title="打开下载选项"
                 aria-label={`下载消息 ${message.id} 的${message.media_label}`}
                 onClick={() =>
@@ -476,6 +503,8 @@ function ChatMessagesView({
   const pendingScrollModeRef = useRef<"bottom" | "focus" | null>(null);
   const pendingFocusIdRef = useRef<number | null>(null);
   const preserveScrollRef = useRef<{
+    element: HTMLElement | null;
+    topBefore: number;
     prevHeight: number;
     prevY: number;
   } | null>(null);
@@ -614,15 +643,27 @@ function ChatMessagesView({
     const generation = generationRef.current;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
-    const prevHeight = document.documentElement.scrollHeight;
-    const prevY = window.scrollY;
     try {
       const response = await api.messages(chatId, oldestId, limitRef.current);
       if (generation !== generationRef.current) return;
       if (response.items.length > 0) {
-        preserveScrollRef.current = { prevHeight, prevY };
+        // 在响应返回、写回 DOM 前重新采集滚动锚点，避免覆盖用户请求期间的滚动
+        const anchorElement =
+          Array.from(
+            document.querySelectorAll<HTMLElement>("[data-message-ids]"),
+          ).find((element) => element.getBoundingClientRect().bottom > 0) ??
+          null;
+        preserveScrollRef.current = {
+          element: anchorElement,
+          topBefore: anchorElement
+            ? anchorElement.getBoundingClientRect().top + window.scrollY
+            : 0,
+          prevHeight: document.documentElement.scrollHeight,
+          prevY: window.scrollY,
+        };
         applyItems(mergeMessages(itemsRef.current, response.items));
       }
+      setError(null);
       hasOlderRef.current = response.has_more;
       setHasOlder(response.has_more);
       setChatInfo((previous) => previous ?? response.chat);
@@ -658,6 +699,7 @@ function ChatMessagesView({
       if (response.items.length > 0) {
         applyItems(mergeMessages(response.items, itemsRef.current));
       }
+      setError(null);
       hasNewerRef.current = response.has_newer;
       setHasNewer(response.has_newer);
       setChatInfo((previous) => previous ?? response.chat);
@@ -753,8 +795,15 @@ function ChatMessagesView({
     const pendingScroll = preserveScrollRef.current;
     if (pendingScroll) {
       preserveScrollRef.current = null;
-      const delta =
-        document.documentElement.scrollHeight - pendingScroll.prevHeight;
+      let delta: number;
+      if (pendingScroll.element && pendingScroll.element.isConnected) {
+        const topAfter =
+          pendingScroll.element.getBoundingClientRect().top + window.scrollY;
+        delta = topAfter - pendingScroll.topBefore;
+      } else {
+        delta =
+          document.documentElement.scrollHeight - pendingScroll.prevHeight;
+      }
       if (delta !== 0) {
         window.scrollTo({
           top: Math.max(0, pendingScroll.prevY + delta),
@@ -775,19 +824,44 @@ function ChatMessagesView({
       const target = pendingFocusIdRef.current;
       pendingFocusIdRef.current = null;
       if (target != null) {
-        const element = document.querySelector<HTMLElement>(
+        const group = document.querySelector<HTMLElement>(
           `[data-message-ids~="${target}"]`,
         );
+        const anchorChild = document.querySelector<HTMLElement>(
+          `[data-message-id="${target}"]`,
+        );
+        const element = anchorChild ?? group;
         if (element) {
+          const sidebar = document.querySelector<HTMLElement>(".sidebar");
+          const sidebarRect = sidebar?.getBoundingClientRect();
+          const stickyTopHeight =
+            sidebarRect &&
+            sidebarRect.width >= window.innerWidth - 2 &&
+            sidebarRect.top <= 0
+              ? sidebarRect.height
+              : 0;
           const rect = element.getBoundingClientRect();
-          if (rect.height > window.innerHeight - 100) {
-            // 相册卡片可能比视口还高，优先让卡片顶部和标题可见
+          if (rect.height > window.innerHeight - 100 - stickyTopHeight) {
+            // 卡片比视口还高时对齐顶部，并避开移动端的 sticky 导航栏
             window.scrollTo({
-              top: Math.max(0, window.scrollY + rect.top - 20),
+              top: Math.max(
+                0,
+                window.scrollY + rect.top - stickyTopHeight - 16,
+              ),
               behavior: "auto",
             });
           } else {
             element.scrollIntoView({ behavior: "auto", block: "center" });
+            const afterRect = element.getBoundingClientRect();
+            if (stickyTopHeight > 0 && afterRect.top < stickyTopHeight + 8) {
+              window.scrollTo({
+                top: Math.max(
+                  0,
+                  window.scrollY + afterRect.top - stickyTopHeight - 16,
+                ),
+                behavior: "auto",
+              });
+            }
           }
         }
       }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import inspect
 import logging
 import re
 import sqlite3
@@ -94,6 +95,8 @@ _STALE_FILE_REF_ERRORS = (
 
 # 相册（媒体组）最多 10 条消息；页尾落在相册中间时按小批次向前补全。
 _ALBUM_FETCH_BATCH = 10
+# Telegram 消息 ID / offset_id 在 MTProto 中是 int32
+_MAX_TELEGRAM_MESSAGE_ID = 2**31 - 1
 
 
 def is_connection_error(exc: BaseException) -> bool:
@@ -157,7 +160,14 @@ def parse_jump_date(value: str) -> datetime:
     raw = (value or "").strip()
     if not raw:
         raise ValueError("日期不能为空")
-    normalized = raw.replace("/", "-").replace(".", "-")
+    # 只规范化日期前缀里的 / 和 . 分隔符，保留时间部分的小数秒
+    date_prefix = re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(.*)$", raw)
+    normalized = (
+        f"{date_prefix.group(1)}-{date_prefix.group(2)}-{date_prefix.group(3)}"
+        f"{date_prefix.group(4)}"
+        if date_prefix
+        else raw
+    )
     match = _DATE_INPUT_RE.match(normalized)
     if not match:
         raise ValueError("日期格式无效，请使用如 2026-01-01 或 2026-01-01 12:30")
@@ -192,11 +202,11 @@ def parse_jump_date(value: str) -> datetime:
             parsed = datetime(
                 year, month, day, hour, minute, second, microsecond
             ).astimezone()
-    except ValueError as exc:
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError) as exc:
         raise ValueError(
             "日期格式无效，请使用如 2026-01-01 或 2026-01-01 12:30"
         ) from exc
-    return parsed.astimezone(timezone.utc)
 
 
 def mask_proxy_url(proxy: str) -> str:
@@ -538,10 +548,19 @@ class TelegramGateway:
         if client is None:
             return
         try:
-            await asyncio.wait_for(client.disconnect(), timeout=timeout)
+            disconnect_coro = getattr(client, "_disconnect_coro", None)
+            if callable(disconnect_coro):
+                # Telethon 的 disconnect() 会返回 asyncio.shield(task)，wait_for 超时
+                # 无法取消内部任务；直接对可取消的内部协程做超时，避免它在我们
+                # 兜底关闭 session 之后继续运行并重新惰性打开 SQLite 连接。
+                await asyncio.wait_for(disconnect_coro(), timeout=timeout)
+            else:
+                result = client.disconnect()
+                if inspect.isawaitable(result):
+                    await asyncio.wait_for(result, timeout=timeout)
         except Exception as exc:  # noqa: BLE001
             log.warning("断开 Telegram 客户端失败: %s", exc)
-            # 兜底：即便 disconnect 超时/失败，也尽量直接关闭底层 SQLite 连接
+            # 兜底：确认 disconnect 协程已结束/取消后，直接关闭底层 SQLite 连接
             session = getattr(client, "session", None)
             close = getattr(session, "close", None)
             if callable(close):
@@ -1243,6 +1262,8 @@ class TelegramGateway:
             raise ValueError("limit 取值范围为 1-100")
         if offset_id < 0:
             raise ValueError("offset_id 不能为负数")
+        if offset_id > _MAX_TELEGRAM_MESSAGE_ID:
+            raise ValueError("offset_id 超出 Telegram 消息 ID 范围")
 
         client = await self._connected()
         entity, _ = await self._resolve_chat_entity(client, chat_id)
@@ -1269,6 +1290,8 @@ class TelegramGateway:
             raise ValueError("limit 取值范围为 1-100")
         if after_id < 0:
             raise ValueError("after_id 不能为负数")
+        if after_id > _MAX_TELEGRAM_MESSAGE_ID:
+            raise ValueError("after_id 超出 Telegram 消息 ID 范围")
 
         client = await self._connected()
         entity, _ = await self._resolve_chat_entity(client, chat_id)
@@ -1328,14 +1351,26 @@ class TelegramGateway:
         anchor_found = False
         anchor_source = "empty"
         if message_id is not None:
-            anchor = await self._fetch_message(client, entity, chat_key, message_id)
+            if message_id <= _MAX_TELEGRAM_MESSAGE_ID:
+                anchor = await self._fetch_message(
+                    client, entity, chat_key, message_id
+                )
             if anchor is not None:
                 anchor_found = True
                 anchor_source = "message"
+            elif message_id > _MAX_TELEGRAM_MESSAGE_ID:
+                # 超出 Telegram int32 消息 ID 范围的输入不可能存在，直接定位到最新消息
+                latest, _ = await self._fetch_older_window(
+                    client, entity, offset_id=0, limit=1
+                )
+                if latest:
+                    anchor = latest[0]
+                    anchor_source = "nearby"
             else:
                 # 目标 ID 可能已删除：定位到 ID 之前最近的一条；如果比最早消息还早则取最早一条
+                nearby_offset = min(message_id + 1, _MAX_TELEGRAM_MESSAGE_ID)
                 nearby, _ = await self._fetch_older_window(
-                    client, entity, offset_id=message_id + 1, limit=1
+                    client, entity, offset_id=nearby_offset, limit=1
                 )
                 if nearby:
                     anchor = nearby[0]

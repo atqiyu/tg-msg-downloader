@@ -86,9 +86,14 @@ export function TaskProgressBlock({ task }: { task: Task }) {
 }
 
 export function TaskOptions({ task }: { task: Task }) {
-  const { request } = task;
+  const { request, result } = task;
   const items: string[] = [];
-  if (request.album) items.push("相册");
+  const messageIds = result?.message_ids ?? [];
+  if (messageIds.length > 1) {
+    items.push(`相册 · ${messageIds.length} 项`);
+  } else if (!result && request.album) {
+    items.push("自动识别相册");
+  }
   if (request.comments) items.push("评论");
   if (request.no_media) items.push("仅元数据");
   if (request.quality) items.push(qualityLabel(request.quality));
