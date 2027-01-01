@@ -471,10 +471,78 @@ class DownloadTaskManager:
                     "mime": mime,
                     "kind": "media" if is_media else "metadata",
                     "previewable": previewable,
+                    "exported": False,
                     "url": f"/api/tasks/{task_id}/files/{quote(normalized)}",
                 }
             )
         return artifacts
+
+    def mark_exported(self, task_id: str, items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Mark media artifacts as exported and delete their private copies."""
+        if task_id not in self._tasks:
+            raise KeyError(task_id)
+        task = self._tasks[task_id]
+        if task.get("status") != "completed":
+            raise ValueError("任务尚未完成，无法标记导出")
+        result = task.get("result") or {}
+        artifacts = result.get("artifacts")
+        if not isinstance(artifacts, list):
+            return copy.deepcopy(task)
+        media_artifacts = {
+            artifact.get("path"): artifact
+            for artifact in artifacts
+            if isinstance(artifact, dict) and artifact.get("kind") == "media"
+        }
+        output = result.get("output_dir")
+        base: Optional[Path] = None
+        if output:
+            try:
+                base = Path(output).resolve()
+            except OSError:
+                base = None
+        changed = False
+        exported_count = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            rel = str(item.get("path") or "").replace("\\", "/").strip()
+            location = str(item.get("location") or "").strip()[:400]
+            artifact = media_artifacts.get(rel)
+            if artifact is None:
+                continue
+            if base is not None:
+                try:
+                    candidate = (base / rel).resolve()
+                    candidate.relative_to(base)
+                except (OSError, ValueError):
+                    candidate = None
+                if candidate is not None and candidate.is_file():
+                    try:
+                        candidate.unlink()
+                    except OSError as exc:
+                        log.warning("删除已导出媒体失败 %s: %s", candidate, exc)
+                    else:
+                        parent = candidate.parent
+                        while parent != base and parent.is_dir():
+                            try:
+                                parent.rmdir()
+                            except OSError:
+                                break
+                            parent = parent.parent
+            if not artifact.get("exported"):
+                artifact["exported"] = True
+                exported_count += 1
+            if location:
+                artifact["exported_to"] = location
+            artifact["previewable"] = False
+            changed = True
+        if changed:
+            result["artifacts"] = artifacts
+            task["result"] = result
+            if exported_count:
+                self._log(task, "info", f"已导出 {exported_count} 个媒体文件到系统媒体库")
+            self._persist()
+        return copy.deepcopy(task)
 
     async def cancel(self, task_id: str) -> Dict[str, Any]:
         if task_id not in self._tasks:

@@ -52,6 +52,7 @@ export function AppProvider({ status, refreshStatus, children }: AppProviderProp
 
   const subsRef = useRef<Map<string, () => void>>(new Map());
   const notifiedRef = useRef<Set<string>>(new Set());
+  const exportWatchRef = useRef<Set<string>>(new Set());
   const toastSeq = useRef(0);
 
   const dismissToast = useCallback((id: string) => {
@@ -81,6 +82,40 @@ export function AppProvider({ status, refreshStatus, children }: AppProviderProp
     });
   }, []);
 
+  const watchExported = useCallback(
+    (taskId: string) => {
+      if (exportWatchRef.current.has(taskId)) return;
+      exportWatchRef.current.add(taskId);
+      const deadline = Date.now() + 20000;
+      const tick = async () => {
+        if (!exportWatchRef.current.has(taskId)) return;
+        let latest: Task;
+        try {
+          latest = await api.task(taskId);
+        } catch {
+          exportWatchRef.current.delete(taskId);
+          return;
+        }
+        upsertTask(latest);
+        const media = (latest.result?.artifacts ?? []).filter(
+          (artifact) => artifact.kind === "media",
+        );
+        const finished =
+          latest.status !== "completed" ||
+          media.length === 0 ||
+          media.every((artifact) => artifact.exported) ||
+          Date.now() >= deadline;
+        if (finished) {
+          exportWatchRef.current.delete(taskId);
+          return;
+        }
+        window.setTimeout(() => void tick(), 1200);
+      };
+      window.setTimeout(() => void tick(), 1200);
+    },
+    [upsertTask],
+  );
+
   const applyTaskUpdate = useCallback(
     (task: Task, announce = true) => {
       upsertTask(task);
@@ -91,13 +126,14 @@ export function AppProvider({ status, refreshStatus, children }: AppProviderProp
         const title = task.result?.chat_title || task.request.target;
         const messageId = task.result?.message_id ?? task.request.message_id;
         notify(`「${title}」消息 ${messageId} 下载完成`, "success");
+        watchExported(task.id);
       } else if (task.status === "failed") {
         notify(`下载失败：${task.error || "未知错误"}`, "error");
       } else if (task.status === "cancelled") {
         notify("任务已取消", "warning");
       }
     },
-    [notify, upsertTask],
+    [notify, upsertTask, watchExported],
   );
 
   const watchTask = useCallback(
@@ -169,6 +205,7 @@ export function AppProvider({ status, refreshStatus, children }: AppProviderProp
     return () => {
       for (const cleanup of Array.from(subsRef.current.values())) cleanup();
       subsRef.current.clear();
+      exportWatchRef.current.clear();
     };
     // 仅在挂载时加载一次历史任务
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -201,6 +238,7 @@ export function AppProvider({ status, refreshStatus, children }: AppProviderProp
   const logout = useCallback(async () => {
     for (const cleanup of Array.from(subsRef.current.values())) cleanup();
     subsRef.current.clear();
+    exportWatchRef.current.clear();
     try {
       const result = await api.logout();
       if (result.remote_logout === false) {

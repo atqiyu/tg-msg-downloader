@@ -51,6 +51,16 @@ object FileNames {
         return cleaned
     }
 
+    fun sanitizeFolderName(name: String?, fallback: String = "chat", maxLength: Int = 80): String {
+        var cleaned = sanitizeDisplayName(name, fallback).trimStart('.', ' ').trim()
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") cleaned = fallback
+        if (cleaned.length > maxLength) {
+            cleaned = cleaned.substring(0, maxLength).trim().trimEnd('.', ' ')
+            if (cleaned.isEmpty()) cleaned = fallback
+        }
+        return cleaned
+    }
+
     fun mimeTypeForName(name: String): String {
         val extension = name.substringAfterLast('.', "").lowercase()
         return when (extension) {

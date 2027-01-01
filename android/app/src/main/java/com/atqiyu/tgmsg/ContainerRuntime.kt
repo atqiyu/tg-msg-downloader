@@ -193,9 +193,14 @@ class ContainerRuntime private constructor(context: Context) {
         return url.toString()
     }
 
-    fun apiRequest(method: String, path: String, timeoutMs: Int = 3_000): ApiResponse {
+    fun apiRequest(
+        method: String,
+        path: String,
+        timeoutMs: Int = 3_000,
+        body: String? = null,
+    ): ApiResponse {
         if (state !is State.Running) throw IOException("本地服务未运行")
-        return LocalApi.request(currentPort, currentToken, method, path, timeoutMs)
+        return LocalApi.request(currentPort, currentToken, method, path, timeoutMs, body)
     }
 
     /** Loopback port and auth token for the in-app download handler. */

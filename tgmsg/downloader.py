@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from telethon import TelegramClient
 
+from . import fast_download
 from .links import MessageTarget
 from .metadata import (
     QualityNotFoundError,
@@ -92,6 +93,23 @@ def _create_progress(
     return bar, callback
 
 
+def _media_dc_id(source) -> Optional[int]:
+    """Best-effort Telegram DC id from a Message/Document/Photo-like object."""
+    for attr in ("document", "photo"):
+        obj = getattr(source, attr, None)
+        dc_id = getattr(obj, "dc_id", None)
+        if isinstance(dc_id, int) and dc_id > 0:
+            return dc_id
+    media = getattr(source, "media", None)
+    if media is not None:
+        for attr in ("document", "photo"):
+            obj = getattr(media, attr, None)
+            dc_id = getattr(obj, "dc_id", None)
+            if isinstance(dc_id, int) and dc_id > 0:
+                return dc_id
+    return None
+
+
 async def _download_media(
     client: TelegramClient,
     media_source,
@@ -114,6 +132,7 @@ async def _download_media(
         on_progress=on_progress,
         message_id=message_id,
     )
+    dc_token = fast_download.set_download_dc_hint(_media_dc_id(media_source))
     try:
         result = await client.download_media(
             media_source,
@@ -121,6 +140,7 @@ async def _download_media(
             progress_callback=callback,
         )
     finally:
+        fast_download.reset_download_dc_hint(dc_token)
         if bar is not None:
             bar.close()
 
@@ -183,60 +203,61 @@ async def download_target(
     metas: List[Dict[str, Any]] = []
     all_files: List[str] = []
 
-    for msg in messages:
-        variant = None
-        if quality:
-            if classify_media(msg) == "video":
+    async with fast_download.DownloadSession(client):
+        for msg in messages:
+            variant = None
+            if quality:
+                if classify_media(msg) == "video":
+                    try:
+                        variant = select_video_variant(msg, quality)
+                    except QualityNotFoundError as exc:
+                        if msg.id == message.id:
+                            raise
+                        log.warning("消息 %s: %s，改为下载原始版本", msg.id, exc)
+                        variant = None
+                elif msg.id == message.id:
+                    log.info("该消息不是视频，忽略 --quality 设置")
+
+            media_info = build_media_info(msg, video_variant=variant)
+            download_source = (
+                variant["doc"] if (variant and not variant.get("is_main")) else msg
+            )
+            downloaded_files: List[str] = []
+
+            if not no_media and media_info and media_info.get("file_name"):
+                media_dir = media_root / str(msg.id)
                 try:
-                    variant = select_video_variant(msg, quality)
-                except QualityNotFoundError as exc:
-                    if msg.id == message.id:
-                        raise
-                    log.warning("消息 %s: %s，改为下载原始版本", msg.id, exc)
-                    variant = None
-            elif msg.id == message.id:
-                log.info("该消息不是视频，忽略 --quality 设置")
+                    saved = await _download_media(
+                        client,
+                        download_source,
+                        media_dir,
+                        media_info["file_name"],
+                        media_info.get("size"),
+                        quiet,
+                        on_progress=progress_callback,
+                        message_id=msg.id,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 单条消息媒体失败不阻断整体流程
+                    log.warning("消息 %s 的媒体下载失败: %s", msg.id, exc)
+                    saved = None
 
-        media_info = build_media_info(msg, video_variant=variant)
-        download_source = (
-            variant["doc"] if (variant and not variant.get("is_main")) else msg
-        )
-        downloaded_files: List[str] = []
+                if saved is not None:
+                    try:
+                        rel = saved.resolve().relative_to(target_dir.resolve()).as_posix()
+                    except ValueError:
+                        rel = str(saved)
+                    downloaded_files.append(rel)
+                    all_files.append(rel)
+                    try:
+                        size_text = format_size(saved.stat().st_size)
+                    except OSError:
+                        size_text = "未知"
+                    log.info("已下载媒体: %s (%s)", saved.name, size_text)
 
-        if not no_media and media_info and media_info.get("file_name"):
-            media_dir = media_root / str(msg.id)
-            try:
-                saved = await _download_media(
-                    client,
-                    download_source,
-                    media_dir,
-                    media_info["file_name"],
-                    media_info.get("size"),
-                    quiet,
-                    on_progress=progress_callback,
-                    message_id=msg.id,
-                )
-            except Exception as exc:  # noqa: BLE001 - 单条消息媒体失败不阻断整体流程
-                log.warning("消息 %s 的媒体下载失败: %s", msg.id, exc)
-                saved = None
-
-            if saved is not None:
-                try:
-                    rel = saved.resolve().relative_to(target_dir.resolve()).as_posix()
-                except ValueError:
-                    rel = str(saved)
-                downloaded_files.append(rel)
-                all_files.append(rel)
-                try:
-                    size_text = format_size(saved.stat().st_size)
-                except OSError:
-                    size_text = "未知"
-                log.info("已下载媒体: %s (%s)", saved.name, size_text)
-
-        meta = build_message_metadata(
-            msg, entity, downloaded_files, media_info=media_info
-        )
-        metas.append(meta)
+            meta = build_message_metadata(
+                msg, entity, downloaded_files, media_info=media_info
+            )
+            metas.append(meta)
 
     target_meta = next(m for m in metas if m["id"] == message.id)
     _write_json(target_dir / "message.json", target_meta)

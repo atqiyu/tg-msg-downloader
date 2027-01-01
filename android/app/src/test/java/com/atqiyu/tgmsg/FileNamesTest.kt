@@ -67,7 +67,10 @@ class FileNamesTest {
         assertEquals("application/octet-stream", FileNames.mimeTypeForName("noext"))
         assertEquals(ExportKind.IMAGE, ExportKind.forMime("image/png"))
         assertEquals(ExportKind.VIDEO, ExportKind.forMime("video/mp4"))
-        assertEquals(ExportKind.AUDIO, ExportKind.forMime("audio/mpeg"))
+        assertEquals(ExportKind.DOWNLOAD, ExportKind.forMime("audio/mpeg"))
         assertEquals(ExportKind.DOWNLOAD, ExportKind.forMime("application/json"))
+        assertEquals("Pictures/tgmsgdown", ExportKind.IMAGE.relativeDir)
+        assertEquals("Movies/tgmsgdown", ExportKind.VIDEO.relativeDir)
+        assertEquals("Download/tgmsgdown", ExportKind.DOWNLOAD.relativeDir)
     }
 }

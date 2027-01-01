@@ -45,6 +45,18 @@ html,
 body,
 #root {
   min-height: 100%;
+  width: 100%;
+  max-width: 100%;
+}
+
+html,
+body {
+  overflow-x: hidden;
+  overflow-x: clip;
+  overscroll-behavior-x: none;
+  touch-action: pan-y;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 body {
@@ -56,6 +68,17 @@ body {
   line-height: 1.55;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+img,
+video,
+canvas,
+iframe {
+  max-width: 100%;
+}
+
+#root {
+  overflow-x: clip;
 }
 
 h1,
@@ -999,6 +1022,9 @@ button:disabled {
 
 .app-shell {
   min-height: 100vh;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
   display: flex;
   background:
     radial-gradient(900px 520px at 78% -8%, rgba(59, 110, 246, 0.11), transparent 60%),
@@ -1191,10 +1217,14 @@ button:disabled {
 .main {
   flex: 1;
   min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
   padding: 34px 38px 72px;
 }
 .page {
+  width: 100%;
   max-width: 1180px;
+  min-width: 0;
   margin: 0 auto;
   animation: fadeUp 0.3s ease;
 }
@@ -2008,6 +2038,40 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.result-text,
+.message-text,
+.meta-value,
+.artifact-name,
+.task-target,
+.chat-title,
+.chat-username,
+.detail-subtitle {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.artifact-exported {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--success, #34d399);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.artifact-exported-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  background: rgba(52, 211, 153, 0.08);
+  color: var(--success, #34d399);
+  font-size: 12px;
+  white-space: nowrap;
+}
 .artifact-meta-row {
   display: flex;
   flex-wrap: wrap;
@@ -2158,9 +2222,11 @@ button:disabled {
   font-size: 11.5px;
   line-height: 1.65;
   color: #b6c8e6;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   max-height: 360px;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .detail-logs {
   max-width: none;

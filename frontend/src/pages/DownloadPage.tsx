@@ -20,6 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { getAndroidBridge } from "../android";
 import { useApp } from "../AppContext";
 import type { DownloadRequest } from "../types";
 import { TaskCard } from "../components/TaskCard";
@@ -52,6 +53,7 @@ function clearSharedTargetQuery(): void {
 
 export function DownloadPage() {
   const { status, tasks, submitDownload } = useApp();
+  const androidBridge = getAndroidBridge();
   const navigate = useNavigate();
   const [mode, setMode] = useState<InputMode>("link");
   const [target, setTarget] = useState(() => readSharedTarget());
@@ -166,9 +168,20 @@ export function DownloadPage() {
           <p>粘贴 Telegram 消息链接，或指定聊天与消息 ID，把文本、媒体和元数据带到本地。</p>
         </div>
         <div className="header-chips">
-          <span className="header-chip" title={status.config.output_dir_resolved}>
+          <span
+            className="header-chip"
+            title={
+              androidBridge
+                ? "下载完成后自动导出到系统媒体库：图片 → Pictures/tgmsgdown/<聊天名>/<消息ID>，视频 → Movies/tgmsgdown/<聊天名>/<消息ID>，其他文件 → Download/tgmsgdown/<聊天名>/<消息ID>"
+                : status.config.output_dir_resolved
+            }
+          >
             <FolderOpen size={14} />
-            <span className="header-chip-text">{status.config.output_dir_resolved}</span>
+            <span className="header-chip-text">
+              {androidBridge
+                ? "自动导出到系统相册 / 下载"
+                : status.config.output_dir_resolved}
+            </span>
           </span>
           <span className={`header-chip ${status.config.proxy_enabled ? "chip-accent" : ""}`}>
             <ShieldCheck size={14} />

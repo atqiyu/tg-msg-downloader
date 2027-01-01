@@ -17,6 +17,7 @@ object LocalApi {
         method: String,
         path: String,
         timeoutMs: Int = 3_000,
+        body: String? = null,
     ): ApiResponse {
         val url = URL("http://127.0.0.1:$port$path")
         val connection = url.openConnection() as HttpURLConnection
@@ -27,6 +28,13 @@ object LocalApi {
             connection.instanceFollowRedirects = false
             connection.setRequestProperty("X-Tgmsg-Token", token)
             connection.setRequestProperty("Accept", "application/json")
+            if (body != null) {
+                connection.doOutput = true
+                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val bytes = body.toByteArray(Charsets.UTF_8)
+                connection.setFixedLengthStreamingMode(bytes.size)
+                connection.outputStream.use { it.write(bytes) }
+            }
             val code = connection.responseCode
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""

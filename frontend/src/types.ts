@@ -191,6 +191,8 @@ export interface Artifact {
   mime: string;
   kind: "media" | "metadata" | string;
   previewable: boolean;
+  exported?: boolean;
+  exported_to?: string;
   url: string;
 }
 

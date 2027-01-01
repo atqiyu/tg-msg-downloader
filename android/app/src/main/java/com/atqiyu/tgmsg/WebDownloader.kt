@@ -27,13 +27,44 @@ object WebDownloader {
     ) {
         executor.execute {
             val result = try {
-                Result.success(downloadBlocking(context, port, token, url, contentDisposition, mimeHint))
+                Result.success(
+                    downloadBlocking(
+                        context,
+                        port,
+                        token,
+                        url,
+                        contentDisposition,
+                        mimeHint,
+                        explicitSubFolder = null,
+                        markExportedAfterSave = true,
+                    ),
+                )
             } catch (exc: Exception) {
                 Result.failure(exc)
             }
             mainHandler.post { onFinished(result) }
         }
     }
+
+    /** Blocking variant used by the service's automatic post-download export. */
+    fun saveToMediaStore(
+        context: Context,
+        port: Int,
+        token: String,
+        url: String,
+        contentDisposition: String? = null,
+        mimeHint: String? = null,
+        subFolder: String = "",
+    ): SavedFile = downloadBlocking(
+        context,
+        port,
+        token,
+        url,
+        contentDisposition,
+        mimeHint,
+        explicitSubFolder = subFolder,
+        markExportedAfterSave = false,
+    )
 
     private fun downloadBlocking(
         context: Context,
@@ -42,6 +73,8 @@ object WebDownloader {
         rawUrl: String,
         contentDisposition: String?,
         mimeHint: String?,
+        explicitSubFolder: String?,
+        markExportedAfterSave: Boolean,
     ): SavedFile {
         val urlText = if (rawUrl.startsWith("/")) "http://127.0.0.1:$port$rawUrl" else rawUrl
         val uri = try {
@@ -77,9 +110,25 @@ object WebDownloader {
                 }
             }
             val kind = ExportKind.forMime(mime)
-            connection.inputStream.use { input ->
-                return MediaStoreExporter.saveStream(context, safeName, mime, kind, input)
+            val fileRef = ExportTarget.parseTaskFileUrl(urlText)
+            val subFolder = explicitSubFolder
+                ?: ExportTarget.resolveSubFolder(port, token, fileRef)
+            val saved = connection.inputStream.use { input ->
+                MediaStoreExporter.saveStream(context, safeName, mime, kind, input, subFolder)
             }
+            if (markExportedAfterSave && fileRef != null && fileRef.artifactPath.startsWith("media/")) {
+                val marked = ExportTarget.markExported(
+                    port,
+                    token,
+                    fileRef.taskId,
+                    fileRef.artifactPath,
+                    saved.location,
+                )
+                if (!marked) {
+                    AppLogger.w("WebDownloader", "标记导出失败 ${fileRef.artifactPath}")
+                }
+            }
+            return saved
         } finally {
             connection.disconnect()
         }

@@ -775,6 +775,61 @@ class WebApiTests(unittest.TestCase):
         listed = self.client.get("/api/tasks").json()["tasks"]
         self.assertEqual(listed[0]["id"], created["id"])
 
+    def test_mark_export_deletes_media_and_persists_flags(self):
+        response = self.client.post(
+            "/api/downloads", json={"target": "https://t.me/testchat/100"}
+        )
+        task_id = response.json()["id"]
+        task = self._wait_terminal(task_id)
+        artifacts = {a["path"]: a for a in task["result"]["artifacts"]}
+        media = artifacts["media/100/clip_720p.mp4"]
+        self.assertFalse(media["exported"])
+        self.assertTrue(media["previewable"])
+        output_dir = Path(task["result"]["output_dir"])
+
+        payload = {
+            "items": [
+                {
+                    "path": "media/100/clip_720p.mp4",
+                    "location": "Movies/tgmsgdown/Test Chat/100/clip_720p.mp4",
+                },
+                {"path": "../secret.txt", "location": "escape"},
+                {
+                    "path": "message.json",
+                    "location": "Download/tgmsgdown/Test Chat/100/message.json",
+                },
+            ]
+        }
+        marked = self.client.post(f"/api/tasks/{task_id}/exports", json=payload)
+        self.assertEqual(marked.status_code, 200)
+        updated = {a["path"]: a for a in marked.json()["result"]["artifacts"]}
+        self.assertTrue(updated["media/100/clip_720p.mp4"]["exported"])
+        self.assertFalse(updated["media/100/clip_720p.mp4"]["previewable"])
+        self.assertEqual(
+            updated["media/100/clip_720p.mp4"]["exported_to"],
+            "Movies/tgmsgdown/Test Chat/100/clip_720p.mp4",
+        )
+        # Metadata artifacts are not marked/deleted by the export endpoint.
+        self.assertFalse(updated["message.json"].get("exported", False))
+        self.assertFalse((output_dir / "media/100/clip_720p.mp4").exists())
+        self.assertTrue((output_dir / "message.json").is_file())
+        self.assertEqual(
+            self.client.get(f"/api/tasks/{task_id}/files/media/100/clip_720p.mp4").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/tasks/{task_id}/files/message.json").status_code, 200
+        )
+
+        again = self.client.post(f"/api/tasks/{task_id}/exports", json=payload)
+        self.assertEqual(again.status_code, 200)
+        self.assertEqual(self.client.post("/api/tasks/nope/exports", json=payload).status_code, 404)
+
+        history = json.loads((Path(self.tmp.name) / "history.json").read_text(encoding="utf-8"))
+        saved = next(t for t in history["tasks"] if t["id"] == task_id)
+        saved_artifacts = {a["path"]: a for a in saved["result"]["artifacts"]}
+        self.assertTrue(saved_artifacts["media/100/clip_720p.mp4"]["exported"])
+
     def test_download_by_chat_and_validation(self):
         response = self.client.post(
             "/api/downloads",

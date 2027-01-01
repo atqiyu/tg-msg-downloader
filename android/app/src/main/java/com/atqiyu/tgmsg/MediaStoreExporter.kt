@@ -15,7 +15,6 @@ import java.io.InputStream
 enum class ExportKind(val relativeDir: String) {
     VIDEO("Movies/tgmsgdown"),
     IMAGE("Pictures/tgmsgdown"),
-    AUDIO("Music/tgmsgdown"),
     DOWNLOAD("Download/tgmsgdown");
 
     companion object {
@@ -24,7 +23,6 @@ enum class ExportKind(val relativeDir: String) {
             return when {
                 normalized.startsWith("video/") -> VIDEO
                 normalized.startsWith("image/") -> IMAGE
-                normalized.startsWith("audio/") -> AUDIO
                 else -> DOWNLOAD
             }
         }
@@ -47,15 +45,17 @@ object MediaStoreExporter {
         mimeType: String,
         kind: ExportKind,
         input: InputStream,
+        subFolder: String = "",
     ): SavedFile {
         val safeName = FileNames.sanitizeDisplayName(displayName)
         val normalizedMime = mimeType.substringBefore(';').trim().ifEmpty {
             FileNames.mimeTypeForName(safeName)
         }
+        val normalizedFolder = ExportLayout.normalizeSubFolder(subFolder)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            saveScoped(context, safeName, normalizedMime, kind, input)
+            saveScoped(context, safeName, normalizedMime, kind, input, normalizedFolder)
         } else {
-            saveLegacy(context, safeName, normalizedMime, kind, input)
+            saveLegacy(context, safeName, normalizedMime, kind, input, normalizedFolder)
         }
     }
 
@@ -76,15 +76,15 @@ object MediaStoreExporter {
         mimeType: String,
         kind: ExportKind,
         input: InputStream,
+        subFolder: String,
     ): SavedFile {
         val resolver = context.contentResolver
         val collection = when (kind) {
             ExportKind.VIDEO -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             ExportKind.IMAGE -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            ExportKind.AUDIO -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             ExportKind.DOWNLOAD -> MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
-        val relativePath = kind.relativeDir.trimEnd('/') + "/"
+        val relativePath = relativePath(kind, subFolder)
         val uniqueName = uniqueDisplayName(resolver, collection, relativePath, displayName)
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, uniqueName)
@@ -142,6 +142,11 @@ object MediaStoreExporter {
         return "$base-${System.currentTimeMillis()}$extension"
     }
 
+    private fun relativePath(kind: ExportKind, subFolder: String): String {
+        val base = kind.relativeDir.trim('/')
+        return if (subFolder.isEmpty()) "$base/" else "$base/$subFolder/"
+    }
+
     @Suppress("DEPRECATION")
     private fun saveLegacy(
         context: Context,
@@ -149,16 +154,18 @@ object MediaStoreExporter {
         mimeType: String,
         kind: ExportKind,
         input: InputStream,
+        subFolder: String,
     ): SavedFile {
         val baseDir = when (kind) {
             ExportKind.VIDEO -> Environment.DIRECTORY_MOVIES
             ExportKind.IMAGE -> Environment.DIRECTORY_PICTURES
-            ExportKind.AUDIO -> Environment.DIRECTORY_MUSIC
             ExportKind.DOWNLOAD -> Environment.DIRECTORY_DOWNLOADS
         }
+        val relativeFolder = kind.relativeDir.substringAfter('/') +
+            if (subFolder.isEmpty()) "" else "/$subFolder"
         val directory = File(
             Environment.getExternalStoragePublicDirectory(baseDir),
-            kind.relativeDir.substringAfter('/'),
+            relativeFolder,
         )
         if (!directory.exists() && !directory.mkdirs()) {
             throw IOException("无法创建目录: ${directory.absolutePath}")
@@ -178,10 +185,15 @@ object MediaStoreExporter {
             throw IOException("没有写入公共下载目录的权限，请在系统设置中允许存储权限", exc)
         }
         MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mimeType), null)
+        val location = buildString {
+            append(kind.relativeDir.trimEnd('/'))
+            if (subFolder.isNotEmpty()) append('/').append(subFolder)
+            append('/').append(file.name)
+        }
         return SavedFile(
             Uri.fromFile(file),
             file.name,
-            "${kind.relativeDir}/${file.name}",
+            location,
         )
     }
 

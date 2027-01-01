@@ -19,8 +19,11 @@ import android.os.Looper
 import android.os.PowerManager
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
@@ -31,6 +34,14 @@ class ContainerService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "tgmsg-task-poll").apply { isDaemon = true }
+    }
+    private val exportExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "tgmsg-auto-export").apply { isDaemon = true }
+    }
+    private val exportPending: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val exportFailures = ConcurrentHashMap<String, Int>()
+    private val exportLedger by lazy {
+        AutoExportLedger(File(AppPaths(filesDir).meta, "auto_export.json"))
     }
 
     private lateinit var notificationManager: NotificationManager
@@ -63,6 +74,8 @@ class ContainerService : Service() {
     private val runtimeListener = ContainerRuntime.Listener { state ->
         if (state !is ContainerRuntime.State.Running) {
             clearActiveTaskState()
+            // A restarted container has a new port/token; give failed exports a fresh start.
+            exportFailures.clear()
         }
         updateNotification()
     }
@@ -132,10 +145,13 @@ class ContainerService : Service() {
             } else {
                 active = 0
             }
-            if (active == 0) {
+            if (active == 0 && exportPending.isEmpty()) {
                 stopRuntimeAndSelf()
             } else {
-                AppLogger.i("ContainerService", "keeping container alive for $active active task(s)")
+                AppLogger.i(
+                    "ContainerService",
+                    "keeping container alive: active=$active, pendingExports=${exportPending.size}",
+                )
             }
         }
         super.onTaskRemoved(rootIntent)
@@ -145,6 +161,7 @@ class ContainerService : Service() {
         unregisterNetworkCallback()
         runtime.removeListener(runtimeListener)
         scheduler.shutdownNow()
+        exportExecutor.shutdownNow()
         releaseWakeLock()
         runtime.stop()
         super.onDestroy()
@@ -333,6 +350,7 @@ class ContainerService : Service() {
             return
         }
         consecutiveFailures = 0
+        queueAutoExports(response.body)
         val parsed = try {
             parseActiveTasks(response.body)
         } catch (exc: Exception) {
@@ -351,8 +369,64 @@ class ContainerService : Service() {
         activeIndeterminate = parsed.indeterminate
         if (parsed.count > 0) acquireWakeLock() else releaseWakeLock()
         if (changed) refreshNotificationOnMain()
-        if (taskRemoved && parsed.count == 0) {
+        if (taskRemoved && parsed.count == 0 && exportPending.isEmpty()) {
             stopRuntimeAndSelf()
+        }
+    }
+
+    /** Queues MediaStore export for artifacts of newly completed tasks. */
+    private fun queueAutoExports(body: String) {
+        val skipped = exportFailures.filterValues { it >= MAX_EXPORT_ATTEMPTS }.keys
+        val candidates = try {
+            exportLedger.plan(body, exportPending, skipped)
+        } catch (exc: Exception) {
+            AppLogger.w("ContainerService", "自动导出计划失败", exc)
+            return
+        }
+        for (artifact in candidates) {
+            if (!exportPending.add(artifact.key)) continue
+            exportExecutor.execute { runAutoExport(artifact) }
+        }
+    }
+
+    private fun runAutoExport(artifact: AutoExportArtifact) {
+        try {
+            val endpoint = runtime.endpoint() ?: throw IOException("本地服务未运行")
+            val (port, token) = endpoint
+            val saved = WebDownloader.saveToMediaStore(
+                applicationContext,
+                port,
+                token,
+                artifact.url,
+                null,
+                artifact.mime,
+                artifact.subFolder,
+            )
+            var privateCopyRemoved = true
+            if (artifact.kind == "media") {
+                privateCopyRemoved = ExportTarget.markExported(
+                    port,
+                    token,
+                    artifact.taskId,
+                    artifact.path,
+                    saved.location,
+                )
+                if (!privateCopyRemoved) {
+                    AppLogger.w("ContainerService", "已导出但未能删除私有副本 ${artifact.path}")
+                }
+            }
+            exportLedger.markExported(artifact.key)
+            exportFailures.remove(artifact.key)
+            AppLogger.i(
+                "ContainerService",
+                "自动导出 ${artifact.name} -> ${saved.location}" +
+                    if (privateCopyRemoved) "" else "（私有副本待清理）",
+            )
+        } catch (exc: Exception) {
+            val attempts = exportFailures.merge(artifact.key, 1, Int::plus) ?: 1
+            AppLogger.w("ContainerService", "自动导出失败 ${artifact.name}（第 $attempts 次）", exc)
+        } finally {
+            exportPending.remove(artifact.key)
         }
     }
 
@@ -476,5 +550,6 @@ class ContainerService : Service() {
         private const val CHANNEL_ID = "tgmsg_service"
         private const val NOTIFICATION_ID = 1001
         private const val POLL_INTERVAL_MS = 1500L
+        private const val MAX_EXPORT_ATTEMPTS = 3
     }
 }

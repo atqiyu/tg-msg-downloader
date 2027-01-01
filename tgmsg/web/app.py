@@ -10,7 +10,7 @@ import secrets
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -73,6 +73,15 @@ class DownloadCreate(BaseModel):
 
 class ResolveLinkRequest(BaseModel):
     target: str
+
+
+class ExportItem(BaseModel):
+    path: str
+    location: str = ""
+
+
+class ExportMarkRequest(BaseModel):
+    items: List[ExportItem] = []
 
 
 def find_static_dir() -> Optional[Path]:
@@ -536,6 +545,15 @@ def create_app(
     async def cancel_task(task_id: str):
         try:
             return await tasks.cancel(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="下载任务不存在") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/tasks/{task_id}/exports")
+    async def mark_task_exports(task_id: str, payload: ExportMarkRequest):
+        try:
+            return tasks.mark_exported(task_id, [item.model_dump() for item in payload.items])
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="下载任务不存在") from exc
         except ValueError as exc:

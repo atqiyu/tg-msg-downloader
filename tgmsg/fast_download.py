@@ -9,12 +9,13 @@ Telethon 默认使用单条 MTProto 连接、按较小分块顺序请求文件�
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import io
 import logging
 import math
 import pathlib
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from telethon import TelegramClient, helpers, types, utils
 from telethon.errors import FileMigrateError
@@ -35,6 +36,116 @@ DEFAULT_CONNECTIONS = 8
 
 _default_connection_count = DEFAULT_CONNECTIONS
 _original_download_file = None
+
+_download_dc_hint: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar(
+    "tgmsg_download_dc_hint", default=None
+)
+_current_pool: contextvars.ContextVar[Optional["DownloadPool"]] = contextvars.ContextVar(
+    "tgmsg_download_pool", default=None
+)
+
+
+def set_download_dc_hint(dc_id: Optional[int]):
+    """Hint the Telegram DC for the next download_media call in this context."""
+    return _download_dc_hint.set(dc_id)
+
+
+def reset_download_dc_hint(token) -> None:
+    _download_dc_hint.reset(token)
+
+
+class DownloadPool:
+    """Reusable per-task pool of MTProto connections for parallel downloads.
+
+    Reusing the same connections across the files of an album avoids
+    reconnecting (and re-exporting authorization) for every file, which is a
+    major cause of long pauses between album items.
+    """
+
+    def __init__(self, client: TelegramClient):
+        self.client = client
+        self._idle: Dict[int, List[MTProtoSender]] = {}
+        self._auth_keys: Dict[int, bytes] = {}
+
+    def auth_key(self, dc_id: int) -> Optional[bytes]:
+        if dc_id == self.client.session.dc_id:
+            return self.client.session.auth_key
+        return self._auth_keys.get(dc_id)
+
+    def remember_auth_key(self, dc_id: int, auth_key: Optional[bytes]) -> None:
+        if auth_key and dc_id != self.client.session.dc_id:
+            self._auth_keys[dc_id] = auth_key
+
+    async def _connection_for(self, dc_id: int):
+        dc = await self.client._get_dc(dc_id)
+        return self.client._connection(
+            dc.ip_address,
+            dc.port,
+            dc.id,
+            loggers=self.client._log,
+            proxy=self.client._proxy,
+            local_addr=self.client._local_addr,
+        )
+
+    async def borrow(self, dc_id: int) -> Optional[MTProtoSender]:
+        bucket = self._idle.get(dc_id)
+        while bucket:
+            sender = bucket.pop()
+            if sender.is_connected():
+                return sender
+            try:
+                await sender.connect(await self._connection_for(dc_id))
+                return sender
+            except Exception:  # noqa: BLE001 - discard broken pooled senders
+                try:
+                    await sender.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+        return None
+
+    async def release(self, dc_id: int, sender: MTProtoSender) -> None:
+        if not sender.is_connected():
+            try:
+                await sender.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        bucket = self._idle.setdefault(dc_id, [])
+        if len(bucket) >= MAX_CONNECTIONS:
+            try:
+                await sender.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        bucket.append(sender)
+
+    async def close(self) -> None:
+        idle, self._idle = self._idle, {}
+        senders = [sender for bucket in idle.values() for sender in bucket]
+        if senders:
+            await asyncio.gather(
+                *(sender.disconnect() for sender in senders),
+                return_exceptions=True,
+            )
+
+
+class DownloadSession:
+    """Binds a DownloadPool to the current asyncio task (one download target)."""
+
+    def __init__(self, client: TelegramClient):
+        self.client = client
+        self.pool = DownloadPool(client)
+        self._token = None
+
+    async def __aenter__(self) -> DownloadPool:
+        self._token = _current_pool.set(self.pool)
+        return self.pool
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        if self._token is not None:
+            _current_pool.reset(self._token)
+            self._token = None
+        await self.pool.close()
 
 
 class _CdnRedirectError(Exception):
@@ -78,20 +189,30 @@ class ParallelDownloader:
     def __init__(self, client: TelegramClient, dc_id: Optional[int] = None):
         self.client = client
         self.dc_id = dc_id or client.session.dc_id
-        self.auth_key = (
-            None
-            if dc_id and client.session.dc_id != dc_id
-            else client.session.auth_key
-        )
+        self.pool: Optional[DownloadPool] = None
+        candidate = _current_pool.get()
+        if candidate is not None and candidate.client is client:
+            self.pool = candidate
+        if dc_id and client.session.dc_id != dc_id:
+            self.auth_key = self.pool.auth_key(self.dc_id) if self.pool else None
+        else:
+            self.auth_key = client.session.auth_key
         self.senders: Optional[List[DownloadSender]] = None
 
-    async def _cleanup(self) -> None:
+    async def _cleanup(self, reusable: bool = False) -> None:
         senders, self.senders = self.senders, None
-        if senders:
+        if not senders:
+            return
+        if reusable and self.pool is not None:
             await asyncio.gather(
-                *(sender.disconnect() for sender in senders),
+                *(self.pool.release(self.dc_id, sender.sender) for sender in senders),
                 return_exceptions=True,
             )
+            return
+        await asyncio.gather(
+            *(sender.disconnect() for sender in senders),
+            return_exceptions=True,
+        )
 
     async def _create_sender(self) -> MTProtoSender:
         dc = await self.client._get_dc(self.dc_id)
@@ -116,6 +237,8 @@ class ParallelDownloader:
                 request = InvokeWithLayerRequest(LAYER, self.client._init_request)
                 await sender.send(request)
                 self.auth_key = sender.auth_key
+                if self.pool is not None:
+                    self.pool.remember_auth_key(self.dc_id, self.auth_key)
             return sender
         except BaseException:
             try:
@@ -127,7 +250,11 @@ class ParallelDownloader:
     async def _create_download_sender(
         self, file, index: int, part_size: int, stride: int, count: int
     ) -> DownloadSender:
-        sender = await self._create_sender()
+        sender = None
+        if self.pool is not None:
+            sender = await self.pool.borrow(self.dc_id)
+        if sender is None:
+            sender = await self._create_sender()
         return DownloadSender(
             self.client,
             sender,
@@ -142,34 +269,83 @@ class ParallelDownloader:
         self, connections: int, file, part_count: int, part_size: int
     ) -> None:
         minimum, remainder = divmod(part_count, connections)
-
-        def next_count() -> int:
-            nonlocal remainder
+        counts: List[int] = []
+        for _ in range(connections):
             if remainder > 0:
                 remainder -= 1
-                return minimum + 1
-            return minimum
+                counts.append(minimum + 1)
+            else:
+                counts.append(minimum)
 
-        # 第一条连接串行建立（跨 DC 时由它导出授权），其余连接并发建立
-        first = await self._create_download_sender(
-            file, 0, part_size, connections * part_size, next_count()
-        )
-        self.senders = [first]
-
-        results = await asyncio.gather(
-            *[
-                self._create_download_sender(
-                    file, i, part_size, connections * part_size, next_count()
+        stride = connections * part_size
+        senders: List[DownloadSender] = []
+        self.senders = senders
+        reused = 0
+        if self.pool is not None:
+            for index in range(connections):
+                sender = await self.pool.borrow(self.dc_id)
+                if sender is None:
+                    break
+                senders.append(
+                    DownloadSender(
+                        self.client,
+                        sender,
+                        file,
+                        index * part_size,
+                        part_size,
+                        stride,
+                        counts[index],
+                    )
                 )
-                for i in range(1, connections)
-            ],
-            return_exceptions=True,
+            reused = len(senders)
+            if senders and not self.auth_key:
+                self.auth_key = getattr(senders[0].sender, "auth_key", None) or self.auth_key
+                self.pool.remember_auth_key(self.dc_id, self.auth_key)
+
+        missing = list(range(reused, connections))
+        if not missing:
+            log.info(
+                "并行下载连接: DC %s，%s 条（复用 %s，新建 0）",
+                self.dc_id,
+                connections,
+                reused,
+            )
+            return
+
+        # 第一条新建连接串行建立（跨 DC 时由它导出授权），其余连接并发建立
+        first_index = missing[0]
+        try:
+            first = await self._create_download_sender(
+                file, first_index, part_size, stride, counts[first_index]
+            )
+        except BaseException:
+            await self._cleanup(reusable=False)
+            raise
+        senders.append(first)
+
+        rest = missing[1:]
+        if rest:
+            results = await asyncio.gather(
+                *[
+                    self._create_download_sender(
+                        file, i, part_size, stride, counts[i]
+                    )
+                    for i in rest
+                ],
+                return_exceptions=True,
+            )
+            errors = [r for r in results if isinstance(r, BaseException)]
+            senders.extend(r for r in results if isinstance(r, DownloadSender))
+            if errors:
+                await self._cleanup(reusable=False)
+                raise errors[0]
+        log.info(
+            "并行下载连接: DC %s，%s 条（复用 %s，新建 %s）",
+            self.dc_id,
+            connections,
+            reused,
+            connections - reused,
         )
-        errors = [r for r in results if isinstance(r, BaseException)]
-        self.senders.extend(r for r in results if isinstance(r, DownloadSender))
-        if errors:
-            await self._cleanup()
-            raise errors[0]
 
     async def download(
         self,
@@ -188,7 +364,7 @@ class ParallelDownloader:
 
         connections = max(1, min(int(connection_count), part_count, MAX_CONNECTIONS))
         await self._init_download(connections, file, part_count, part_size)
-
+        reusable = False
         try:
             part = 0
             while part < part_count:
@@ -209,6 +385,7 @@ class ParallelDownloader:
                                 await asyncio.gather(
                                     *tasks[i + 1 :], return_exceptions=True
                                 )
+                            reusable = True
                             return
                         yield data
                         part += 1
@@ -218,8 +395,9 @@ class ParallelDownloader:
                             other.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
                     raise
+            reusable = True
         finally:
-            await self._cleanup()
+            await self._cleanup(reusable=reusable)
 
 
 async def parallel_download_file(
@@ -319,7 +497,7 @@ async def _patched_download_file(
     except Exception:  # noqa: BLE001
         return await original(self, input_location, file, **fallback_kwargs)
     if dc_id is None:
-        dc_id = resolved_dc
+        dc_id = resolved_dc or _download_dc_hint.get()
 
     if isinstance(file, pathlib.Path):
         file = str(file.absolute())

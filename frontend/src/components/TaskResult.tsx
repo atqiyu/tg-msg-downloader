@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import {
+  CheckCircle2,
   Download,
   ExternalLink,
   File,
@@ -36,7 +37,7 @@ export function ArtifactIcon({ artifact, size = 18 }: { artifact: Artifact; size
 }
 
 export function MediaPreview({ artifacts }: { artifacts: Artifact[] }) {
-  const previewable = artifacts.filter((artifact) => artifact.previewable);
+  const previewable = artifacts.filter((artifact) => artifact.previewable && !artifact.exported);
   if (!previewable.length) return null;
 
   const images = previewable.filter((artifact) => artifact.mime.startsWith("image/"));
@@ -271,15 +272,28 @@ export function TaskResultView({
                   {fileKindLabel(artifact.name)}
                   {artifact.mime ? ` · ${artifact.mime}` : ""} · {formatBytes(artifact.size)}
                 </div>
+                {artifact.exported && (
+                  <div className="artifact-exported" title={artifact.exported_to || "已导出到系统媒体库"}>
+                    <CheckCircle2 size={12} />
+                    {artifact.exported_to ? `已导出：${artifact.exported_to}` : "已导出到系统媒体库"}
+                  </div>
+                )}
               </div>
-              <a
-                className="btn btn-sm btn-secondary"
-                href={artifact.url}
-                download={artifact.name}
-              >
-                <Download size={14} />
-                下载
-              </a>
+              {artifact.exported ? (
+                <span className="artifact-exported-badge">
+                  <CheckCircle2 size={14} />
+                  已导出
+                </span>
+              ) : (
+                <a
+                  className="btn btn-sm btn-secondary"
+                  href={artifact.url}
+                  download={artifact.name}
+                >
+                  <Download size={14} />
+                  下载
+                </a>
+              )}
             </div>
           ))}
         </div>
