@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   AlertCircle,
@@ -26,11 +26,39 @@ import { TaskCard } from "../components/TaskCard";
 
 type InputMode = "link" | "chat";
 
+/** Android share sheet passes a t.me link via ?target=...; prefill the input. */
+function readSharedTarget(): string {
+  try {
+    return (new URLSearchParams(window.location.search).get("target") || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function clearSharedTargetQuery(): void {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("target")) return;
+    url.searchParams.delete("target");
+    window.history.replaceState(
+      window.history.state,
+      "",
+      url.pathname + (url.search ? url.search : "") + url.hash,
+    );
+  } catch {
+    // ignore malformed URLs
+  }
+}
+
 export function DownloadPage() {
   const { status, tasks, submitDownload } = useApp();
   const navigate = useNavigate();
   const [mode, setMode] = useState<InputMode>("link");
-  const [target, setTarget] = useState("");
+  const [target, setTarget] = useState(() => readSharedTarget());
+
+  useEffect(() => {
+    clearSharedTargetQuery();
+  }, []);
   const [chat, setChat] = useState("");
   const [messageId, setMessageId] = useState("");
   const [quality, setQuality] = useState("");

@@ -45,6 +45,8 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (options.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
+  // 本地 token 鉴权模式下用于防跨站写请求；桌面无 token 时无副作用。
+  headers.set("X-Requested-With", "tgmsg-web");
   let response: Response;
   try {
     response = await fetch(path, { ...options, headers });

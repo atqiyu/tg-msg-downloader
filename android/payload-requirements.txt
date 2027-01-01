@@ -1,0 +1,23 @@
+# Pinned aarch64 Linux packages embedded in the Android app payload.
+# pyaes is fetched as an sdist by build_payload.py (it publishes no wheel).
+annotated-doc==0.0.7
+annotated-types==0.9.0
+anyio==4.17.0
+click==8.5.1
+cryptg==0.6.1
+fastapi==0.170.9
+h11==0.16.0
+idna==3.22
+opentelemetry-api==1.46.2
+pyasn1==0.6.5
+pydantic==2.14.4
+pydantic-core==2.50.5
+python-socks==3.2.2
+PyYAML==6.0.5
+rsa==4.9.1
+starlette==1.11.2
+telethon==1.46.0
+tqdm==4.70.2
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+uvicorn==0.58.0

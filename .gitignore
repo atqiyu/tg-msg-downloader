@@ -36,3 +36,14 @@ output/
 .idea/
 .vscode/
 .DS_Store
+
+# Android build outputs / generated assets / signing material
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+android/app/src/main/assets/rootfs.tgz
+android/app/src/main/assets/payload.tgz
+android/app/src/main/assets/manifest.json
+*.jks
+*.keystore

@@ -7,8 +7,10 @@ import {
   MessagesSquare,
   Settings,
   Wifi,
+  Wrench,
 } from "lucide-react";
 import { useApp } from "../AppContext";
+import { getAndroidBridge } from "../android";
 import { gradientFor, initialsFor } from "../format";
 import { Brand } from "./Logo";
 import { Modal } from "./Modal";
@@ -23,6 +25,7 @@ const NAV_ITEMS = [
 export function Sidebar() {
   const { status, tasks, logout, notify } = useApp();
   const navigate = useNavigate();
+  const androidBridge = getAndroidBridge();
   const [confirming, setConfirming] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const activeCount = tasks.filter(
@@ -70,6 +73,16 @@ export function Sidebar() {
               </NavLink>
             );
           })}
+          {androidBridge && (
+            <button
+              type="button"
+              className="nav-item nav-item-button android-tools-nav"
+              onClick={() => androidBridge.openMenu()}
+            >
+              <Wrench size={18} />
+              <span>Android 工具</span>
+            </button>
+          )}
         </nav>
 
         <div className="sidebar-spacer" />

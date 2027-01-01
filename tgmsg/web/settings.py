@@ -43,6 +43,9 @@ class WebSettings:
     host: str = "127.0.0.1"
     port: int = 8765
     open_browser: bool = True
+    # 可选的本机访问令牌。设置后页面与 API 都需要令牌：首次用 ?token= 换取
+    # HttpOnly Cookie，或请求携带 X-Tgmsg-Token 头。供 Android 容器壳使用。
+    auth_token: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.data_dir = Path(self.data_dir).expanduser().resolve()
@@ -59,15 +62,20 @@ def build_settings(
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = True,
+    auth_token: Optional[str] = None,
 ) -> WebSettings:
     base = Path(data_dir).expanduser().resolve() if data_dir else default_data_dir()
     config_path = (
         Path(config).expanduser().resolve() if config else base / "config.yaml"
     )
+    if auth_token is None:
+        auth_token = os.getenv("TGMSG_AUTH_TOKEN")
+    auth_token = (auth_token or "").strip() or None
     return WebSettings(
         data_dir=base,
         config_path=config_path,
         host=host,
         port=port,
         open_browser=open_browser,
+        auth_token=auth_token,
     )

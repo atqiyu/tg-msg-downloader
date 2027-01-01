@@ -20,9 +20,11 @@ import {
   ShieldCheck,
   Smartphone,
   WifiOff,
+  Wrench,
   Zap,
 } from "lucide-react";
 import { api } from "../api";
+import { getAndroidBridge } from "../android";
 import type { AppStatus, ConfigUpdate } from "../types";
 import { LogoMark } from "./Logo";
 
@@ -41,6 +43,7 @@ const FEATURES = [
 ];
 
 export function AuthScreen({ status, refreshStatus }: AuthScreenProps) {
+  const androidBridge = getAndroidBridge();
   const initialStep: Step = !status.configured
     ? "config"
     : status.password_required
@@ -299,7 +302,7 @@ export function AuthScreen({ status, refreshStatus }: AuthScreenProps) {
           : "输入两步验证密码";
   const subtitle =
     step === "config"
-      ? "填写 Telegram API 凭证，之后即可在浏览器中完成验证码登录。"
+      ? "填写 Telegram API 凭证，之后即可完成验证码登录。"
       : step === "phone"
         ? "我们会向你的 Telegram 客户端发送一条包含验证码的消息。"
         : step === "code"
@@ -308,6 +311,17 @@ export function AuthScreen({ status, refreshStatus }: AuthScreenProps) {
 
   return (
     <div className="auth-page">
+      {androidBridge && (
+        <button
+          type="button"
+          className="auth-android-fab"
+          onClick={() => androidBridge.openMenu()}
+          title="Android 工具"
+        >
+          <Wrench size={14} />
+          <span>工具</span>
+        </button>
+      )}
       <div className="aurora aurora-one" />
       <div className="aurora aurora-two" />
       <div className="auth-grid">
@@ -325,8 +339,8 @@ export function AuthScreen({ status, refreshStatus }: AuthScreenProps) {
             <span>完整带到本地。</span>
           </h1>
           <p className="auth-hero-lead">
-            在浏览器里浏览聊天、按消息 ID 下载文本、原始媒体、相册和评论，
-            所有凭证与文件都只保存在这台电脑上。
+            浏览聊天、按消息 ID 下载文本、原始媒体、相册和评论，
+            所有凭证与文件都只保存在本机。
           </p>
           <div className="auth-features">
             {FEATURES.map((feature) => {

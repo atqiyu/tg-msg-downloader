@@ -6,11 +6,12 @@ import asyncio
 import json
 import logging
 import mimetypes
+import secrets
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
@@ -129,6 +130,12 @@ _SPA_CSP = (
 )
 _FILE_CSP = "sandbox; default-src 'none'"
 
+_AUTH_COOKIE = "tgmsg_auth"
+_AUTH_HEADER = "x-tgmsg-token"
+_CSRF_HEADER = "x-requested-with"
+_CSRF_VALUE = "tgmsg-web"
+_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+
 
 def create_app(
     settings: Optional[WebSettings] = None,
@@ -168,6 +175,7 @@ def create_app(
     app.state.tasks = tasks
     config_lock = asyncio.Lock()
     allowed_hosts = _allowed_hostnames(settings)
+    auth_token = (settings.auth_token or "").strip() or None
 
     # ------------------------------------------------------------------ 本地访问防护
 
@@ -198,7 +206,7 @@ def create_app(
         if sec_fetch_site == "cross-site":
             return JSONResponse({"detail": "拒绝跨站请求。"}, status_code=403)
 
-        if request.method not in ("GET", "HEAD", "OPTIONS"):
+        if request.method not in _SAFE_METHODS:
             referer = request.headers.get("referer")
             if referer:
                 try:
@@ -208,6 +216,64 @@ def create_app(
                 if referer_host not in allowed_hosts:
                     return JSONResponse(
                         {"detail": "拒绝跨站请求：Referer 不在允许列表中。"},
+                        status_code=403,
+                    )
+
+        if auth_token:
+            redirect: Optional[Response] = None
+            header_token = request.headers.get(_AUTH_HEADER)
+            cookie_token = request.cookies.get(_AUTH_COOKIE)
+            via_header = bool(
+                header_token is not None
+                and secrets.compare_digest(header_token, auth_token)
+            )
+            via_cookie = bool(
+                cookie_token is not None
+                and secrets.compare_digest(cookie_token, auth_token)
+            )
+            query_token = request.query_params.get("token")
+            if (
+                request.method in ("GET", "HEAD")
+                and query_token is not None
+                and secrets.compare_digest(query_token, auth_token)
+            ):
+                # 把 URL 中的 token 换成 HttpOnly Cookie，并从地址栏移除 token，
+                # 避免留在历史记录/Referer 中（即使 Cookie 已存在也重定向清理）。
+                remaining = [
+                    (key, value)
+                    for key, value in parse_qsl(
+                        request.url.query, keep_blank_values=True
+                    )
+                    if key != "token"
+                ]
+                location = request.url.path
+                if remaining:
+                    location += "?" + urlencode(remaining)
+                redirect = Response(status_code=302)
+                redirect.headers["Location"] = location
+                redirect.headers["Cache-Control"] = "no-store"
+                redirect.set_cookie(
+                    _AUTH_COOKIE,
+                    auth_token,
+                    path="/",
+                    httponly=True,
+                    samesite="strict",
+                )
+                redirect.headers.setdefault("X-Content-Type-Options", "nosniff")
+                redirect.headers.setdefault("X-Frame-Options", "DENY")
+                redirect.headers.setdefault("Referrer-Policy", "same-origin")
+                return redirect
+            if not via_header and not via_cookie:
+                return JSONResponse(
+                    {"detail": "未授权：缺少或无效的访问令牌。"},
+                    status_code=401,
+                    headers={"Cache-Control": "no-store"},
+                )
+            if via_cookie and not via_header and request.method not in _SAFE_METHODS:
+                requested_with = request.headers.get(_CSRF_HEADER, "")
+                if not secrets.compare_digest(requested_with, _CSRF_VALUE):
+                    return JSONResponse(
+                        {"detail": "拒绝请求：缺少防跨站请求标记。"},
                         status_code=403,
                     )
 

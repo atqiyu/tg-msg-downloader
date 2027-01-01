@@ -1,0 +1,134 @@
+# tg-msg-downloader Android App
+
+独立 Android 应用（arm64-v8a，最低 Android 8.0 / API 26）：在应用私有目录中内置一份精简 **Ubuntu 22.04 arm64** 根文件系统，通过 `termux/proot` 运行打包好的 Python 后端，主界面使用系统 WebView 加载现有 React WebUI，并附带原生前台服务、下载通知、相册/下载导出、分享链接接收与工具菜单。
+
+## 架构
+
+```text
+APK
+├─ Kotlin 壳
+│  ├─ MainActivity + WebView（127.0.0.1 随机端口 + 每次启动随机 Token）
+│  ├─ ContainerService（specialUse 前台服务 + 通知进度/取消 + WakeLock）
+│  ├─ NativeBridge（WebUI 内“Android 工具”入口）
+│  └─ 初始化/错误页面（进度、重试、重置环境、导出日志）
+├─ jniLibs/arm64-v8a
+│  ├─ libproot_exec.so        termux/proot 5.1.107.107（NDK r29 构建）
+│  ├─ libproot_loader.so      proot loader（PROOT_LOADER，绕过 Android 10+ W^X）
+│  └─ libtgmsg_launcher.so    setsid + PR_SET_PDEATHSIG + PID 记录，然后 exec proot
+└─ assets
+   ├─ rootfs.tgz              精简 Ubuntu 22.04.5 arm64（约 24 MB）
+   ├─ payload.tgz             可重定位 CPython 3.12 + 固定版本依赖 + tgmsg 源码 + 前端（约 22 MB）
+   └─ manifest.json           版本与 SHA256/大小（构建时生成）
+```
+
+运行时目录（`/data/user/0/com.atqiyu.tgmsg/files`）：
+
+- `rootfs/`：解压后的 Ubuntu rootfs
+- `app/`：解压后的后端 payload（bind 到 guest `/opt/tgmsg`）
+- `data/`：`config.yaml`、Telegram session、`output/`、`download_history.json`（bind 到 `/mnt/tgmsg-data`），更新/重置时保留
+- `run/`、`logs/`、`tmp/`：PID、动态 `resolv.conf`、应用/容器日志与 proot 临时目录
+
+### 安全设计
+
+- 后端只监听 `127.0.0.1` 随机端口；每次启动生成 24 字节随机 Token（仅通过环境变量传给容器进程，不写入日志）。
+- Token 鉴权：首次加载 `/?token=...` 后服务端设置 `HttpOnly; SameSite=Strict` Cookie 并 302 去掉 URL 中的 token；API 也接受 `X-Tgmsg-Token` 请求头（供 Kotlin 原生轮询）；使用 Cookie 的非只读请求还要求 `X-Requested-With: tgmsg-web`。
+- WebView 禁用文件访问、禁止混合内容、仅允许 `127.0.0.1/localhost` 明文（`network_security_config.xml`），外部链接交给系统浏览器。
+- `allowBackup=false`；所有凭证/session 仅在应用私有目录；不申请 `MANAGE_EXTERNAL_STORAGE`。
+- 导出文件通过 MediaStore `IS_PENDING` 写入 `Movies/tgmsgdown`、`Pictures/tgmsgdown`、`Music/tgmsgdown`、`Download/tgmsgdown`，无需存储权限（Android 10+）；API 26–28 回退公共目录 + MediaScanner 并申请旧存储权限。
+
+### 生命周期与清理
+
+- 单个长期 proot 进程在 `specialUse` 前台服务中运行，下载期间持有 `PARTIAL_WAKE_LOCK`，通知显示进度并支持“取消当前任务 / 退出服务 / 打开”。
+- 启动器设置 `PR_SET_PDEATHSIG=SIGKILL` 并 `setsid()`；proot 使用 `--kill-on-exit`（`PTRACE_O_EXITKILL`）。应用进程被杀时 proot 与 guest Python 一并退出；测试已验证 `force-stop`/`kill -9` 无残留。
+- 服务 `START_STICKY` 被系统回收后自动重启；空闲且从最近任务划掉 App 时自动停止服务并终止容器。
+- 首次启动/资源版本变化时校验 SHA256、解压到临时目录并原子替换；`data/` 始终保留；支持原生菜单“重置运行环境”（保留配置与登录会话）。
+
+### 原生功能
+
+- 接收系统分享的 `t.me` / `tg://` 文本，自动预填到“下载消息”输入框。
+- WebUI 内文件下载由 WebView `DownloadListener` 接管，带 Token 拉取并导出到系统媒体库/下载目录。
+- **Android 工具入口**：登录后位于顶部导航栏（桌面宽度为侧边栏）的扳手图标「Android 工具」；登录页在右上角显示「工具」胶囊按钮。打开底部卡片式工具面板，按“服务 / 登录会话 / 系统”分组提供：重启服务、导出日志、导出/导入登录会话、通知权限、电池与保活、系统下载目录、关于、重置运行环境、退出服务并关闭。弹窗与密码框均使用与 WebUI 一致的深色主题。
+- **登录会话加密导出/导入**：
+  - 导出：设置至少 8 位密码 → 通过系统 SAF 选择保存位置（默认文件名 `tgmsg-session-YYYYMMDD-HHmm.tgmsgbackup`）。导出期间会暂停本地容器，对 `tgmsg.session` 做 SQLite 完整性校验/检查点后，与 `api_id`、`api_hash`、会话名等一并封装并用 **PBKDF2-HMAC-SHA256（210,000 次迭代）+ AES-256-GCM** 加密。
+  - 导入：输入备份密码并选择 `.tgmsgbackup` 文件；先校验密码与文件格式，再暂停容器、原子替换 session、更新 `config.yaml`（保留代理/输出目录等其他设置）并重启服务；完成后检查 `/api/status` 是否已授权。备份文件不包含代理地址。
+  - 备份等同于账号登录凭据：不要发送给他人；密码丢失无法恢复。同一会话不建议同时在两台设备上使用。
+
+## 本地构建
+
+前置条件：
+
+- JDK 17、Android SDK Platform 36、Build-Tools 36.0.0
+- Python 3.10+（构建脚本在 3.14 上验证；CI 使用 3.12；Linux 下若 Python < 3.14 需安装 `zstd` 命令行解压 `.deb`）
+- Node.js 22+ / npm
+- 仅重新编译 proot/loader 时需要 Android NDK r28+（r29 已验证），仓库已包含预编译产物与 GPL 许可文件
+
+```bash
+# 1. 构建前端
+cd frontend && npm ci && npm run build && cd ..
+
+# 2. 构建精简 Ubuntu 22.04 arm64 rootfs（首次会下载约 28MB 到 android/build/cache）
+python android/scripts/build_rootfs.py
+
+# 3. 构建 Android 后端 payload（可重定位 CPython 3.12 + aarch64 wheels + 当前源码/前端）
+python android/scripts/build_payload.py
+
+# 4. 复制到 assets 并生成 manifest.json
+python android/scripts/prepare_assets.py
+
+# 5. 运行 Kotlin 单元测试并构建 APK
+cd android
+./gradlew testDebugUnitTest assembleDebug
+# 产物：android/app/build/outputs/apk/debug/app-debug.apk（约 47 MB）
+```
+
+环境变量会覆盖 `android/build/cache` 中已缓存的下载文件；构建脚本会校验固定的 SHA256。
+
+### 发布签名
+
+Release 构建默认使用 debug 签名作为本地回退，便于直接安装测试。正式发布请通过环境变量提供持久化 keystore（CI 中对应同名 Secrets）：
+
+| 环境变量 | 说明 |
+|---|---|
+| `TGMSG_ANDROID_KEYSTORE` | keystore 文件路径 |
+| `TGMSG_ANDROID_KEYSTORE_PASSWORD` | keystore 密码 |
+| `TGMSG_ANDROID_KEY_ALIAS` | key alias |
+| `TGMSG_ANDROID_KEY_PASSWORD` | key 密码 |
+
+```bash
+cd android && ./gradlew assembleRelease
+# 产物：android/app/build/outputs/apk/release/app-release.apk
+```
+
+CI 中 `ANDROID_KEYSTORE_BASE64` Secret 解码为临时 keystore 后设置上述变量。
+
+### 重新编译 proot / loader（可选）
+
+仓库内的 `libproot_exec.so` / `libproot_loader.so` 由 `termux/proot` 提交 `38186ea7fbdd3b2dafdac8c60d441b4933694109` + 静态 `talloc 2.6.0` 使用 NDK r29 构建，`PROOT_UNBUNDLE_LOADER` 为 unbundled 模式，运行时由 `PROOT_LOADER` 指向 `libproot_loader.so`。在 Linux/macOS 上可运行：
+
+```bash
+ANDROID_NDK_HOME=/path/to/ndk/29.0.14206865 bash android/native/build_proot.sh
+```
+
+`proot` 采用 GPL-2.0-or-later 许可（`PROOT-COPYING` 随二进制保留），源码地址：<https://github.com/termux/proot>。`talloc` 采用 LGPL-3.0-or-later。
+
+## 测试
+
+```bash
+# Python 后端测试（含 Token 鉴权）
+python -m unittest discover -s tests -v
+
+# 前端类型检查与构建
+cd frontend && npm run build
+
+# Android Kotlin 单元测试
+cd android && ./gradlew testDebugUnitTest
+```
+
+真机回归（Android 14 / OPPO PGJM10）覆盖：
+
+- 首次安装解压进度、WebView 登录/工作台加载、Android 工具入口；
+- 真实 Telegram session 读取聊天列表、下载消息/图片、任务进度通知与取消、WakeLock；
+- WebView 下载文件导出到 `Download/tgmsgdown` 与 `Pictures/tgmsgdown`；
+- 分享 `t.me` 链接预填、顶部导航与登录页 Android 工具入口、新底部工具面板、服务重启、重置环境保留 `data/`；
+- 登录会话加密导出到 SAF 文件、清空本地登录后通过备份文件 + 密码恢复登录并验证已授权；Kotlin 单测覆盖加密往返、错误密码/篡改文件、配置合并与路径校验；
+- 系统返回键 SPA 回退与最小化、后台划掉空闲任务自动停止、`force-stop`/`kill -9` 清理 proot 与 Python 进程。

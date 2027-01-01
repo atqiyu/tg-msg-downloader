@@ -21,6 +21,7 @@
   - 用户名/ID + 消息 ID：`@channel 123`、`-1001234567890 123`
   - 简写：`channel:123`、`-1001234567890:123`
 - **CLI**：`tgmsg <target>`、`tgmsg list`、`tgmsg chats`、`tgmsg web`
+- **Android App**：内置 proot Ubuntu 22.04 + Python 后端 + WebView WebUI，支持前台下载通知、分享链接、相册/下载导出与原生工具菜单（见 [`android/README.md`](android/README.md)）
 - 下载消息正文、发送者、时间、统计信息、转发/回复信息、媒体信息
 - 下载图片、视频、音频、语音、贴纸、GIF、文档、联系人 vCard 等媒体
 - 视频画质选择：`1080p/720p/480p/worst/best/original`（利用 Telegram 的 `alt_documents` 多画质版本，优先 H.264；非原始版本文件名追加画质后缀，如 `视频_720p.mp4`）
@@ -65,6 +66,20 @@
 - 需要 glibc 2.35 及以上（Ubuntu 22.04+、Debian 12+ 等）；用 `uname -m` 确认架构：`x86_64` 选 x64，`aarch64` 选 arm64。
 
 > 发布包由 GitHub Actions 在 `windows-latest`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm` 四个原生架构运行器上自动构建并做冻结构建冒烟测试，详见 `.github/workflows/release.yml`。
+
+## Android App（arm64）
+
+Android 版是独立 APK（最低 Android 8.0，arm64-v8a）：应用内置精简 Ubuntu 22.04 运行环境（proot），启动内置的 Python 后端，并在 WebView 中加载同一套 React WebUI，无需 root、Termux 或电脑。
+
+| 文件 | 说明 |
+|------|------|
+| `tg-msg-downloader-<版本>-android-arm64.apk` | 通用 arm64 APK，下载后直接安装（需允许安装未知来源应用） |
+
+- 首次启动自动校验并解压内置运行环境（约 15 秒，之后冷启动约 2–3 秒）；所有数据存放在应用私有目录，不申请“所有文件访问”权限。
+- 本地服务仅监听 `127.0.0.1` 随机端口并由每次启动的随机 Token 保护；WebView 与原生轮询都通过 Token/Cookie 鉴权。
+- 原生增强：前台服务与下载进度通知（支持取消）、熄屏下载 WakeLock、系统分享接收 `t.me`/`tg://` 消息链接并自动预填、WebUI 文件下载直接保存到系统媒体库/下载目录（`Movies/tgmsgdown`、`Pictures/tgmsgdown`、`Download/tgmsgdown`）、日志导出、登录会话加密导出/导入（AES-256-GCM + PBKDF2，通过系统文件选择器保存/读取）、重启服务、重置运行环境（保留配置与登录会话）与电池优化设置。
+- 顶部导航栏（登录页右上角）提供「Android 工具」入口，底部卡片式面板按服务/登录会话/系统分组；覆盖安装更新只要签名一致就会保留登录 session，无需重新登录。
+- 详细架构、安全设计、签名与本地构建步骤见 [`android/README.md`](android/README.md)。
 
 ## 从源码运行
 
@@ -391,6 +406,12 @@ tg-msg-downloader/
 │   │   └── pages/        # 下载、聊天列表、消息浏览、下载记录、设置
 │   ├── package.json
 │   └── vite.config.ts
+├── android/              # Android App（Kotlin + WebView + 内置 proot Linux 运行环境）
+│   ├── app/              # Gradle 应用模块（Kotlin 源码、资源、jniLibs；assets 由脚本生成）
+│   ├── native/           # PDEATHSIG 启动器源码与 proot 重建脚本
+│   ├── scripts/          # rootfs / 后端 payload / assets 构建脚本
+│   ├── payload-requirements.txt
+│   └── README.md         # Android 架构、构建、签名与测试说明
 ├── packaging/
 │   ├── build.py          # PyInstaller 构建脚本（Windows/Linux 通用）
 │   ├── entrypoint.py
@@ -399,8 +420,8 @@ tg-msg-downloader/
 │   ├── windows/          # Inno Setup 安装脚本、便携包脚本、README
 │   └── linux/            # tar.gz / .deb 打包脚本、install.sh、README
 ├── .github/workflows/
-│   ├── ci.yml            # Windows/Linux × x64/ARM64 测试与前端构建
-│   └── release.yml       # 打 tag 自动构建四个平台并发布 GitHub Release
+│   ├── ci.yml            # Windows/Linux × x64/ARM64 测试、前端构建与 Android 构建
+│   └── release.yml       # 打 tag 自动构建桌面四平台 + Android APK 并发布 GitHub Release
 ├── tests/                # 单元测试（CLI、元数据、下载流程、Web API、任务、网关）
 ├── config.yaml.example
 ├── requirements.txt / requirements-dev.txt
@@ -420,6 +441,9 @@ python -m unittest discover -s tests -v
 cd frontend
 npm ci
 npm run build
+
+# Android Kotlin 单元测试（需先生成 assets，完整步骤见 android/README.md）
+cd android && ./gradlew testDebugUnitTest
 ```
 
 ### 本地打包
@@ -443,12 +467,13 @@ bash packaging/linux/package.sh
 ### 发布新版本
 
 1. 修改 `tgmsg/__init__.py`、`pyproject.toml`、`frontend/package.json`（以及 `package-lock.json`）中的版本号并提交。
-2. 推送标签：`git tag v0.8.1 && git push origin v0.8.1`。
+2. 推送标签：`git tag v0.9.0 && git push origin v0.9.0`。
 3. GitHub Actions 会运行测试，并在 `windows-latest`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm` 上原生构建、对冻结构建做冒烟测试，然后自动创建 GitHub Release，上传：
    - `tg-msg-downloader-setup-<版本>-windows-x64.exe` / `...-windows-arm64.exe`（Windows 一键安装程序）
    - `tgmsg-web-<版本>-windows-x64-portable.zip` / `...-windows-arm64-portable.zip`（Windows 便携版）
    - `tgmsg-web_<版本>_amd64.deb` / `tgmsg-web_<版本>_arm64.deb`（Linux 一键安装包）
    - `tgmsg-web-<版本>-linux-x64.tar.gz` / `...-linux-arm64.tar.gz`（Linux 便携包，内含 `install.sh`）
+   - `tg-msg-downloader-<版本>-android-arm64.apk`（Android arm64 独立 APK；正式签名需配置 `ANDROID_KEYSTORE_BASE64` 等 Secrets，未配置时回退 debug 签名）
 
 ## 常见问题
 

@@ -816,6 +816,37 @@ button:disabled {
   color: #94a8cb;
 }
 
+.auth-android-fab {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(15, 24, 42, 0.82);
+  backdrop-filter: blur(14px);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgba(2, 6, 18, 0.38);
+  transition:
+    background 0.15s ease,
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+.auth-android-fab:hover {
+  background: rgba(24, 39, 67, 0.94);
+  color: #fff;
+  border-color: rgba(91, 140, 255, 0.45);
+}
+.auth-android-fab svg {
+  color: var(--accent);
+}
+
 .auth-alert {
   display: flex;
   gap: 10px;
@@ -1053,6 +1084,17 @@ button:disabled {
 }
 .nav-item.active svg {
   color: #82acff;
+}
+.nav-item-button {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+}
+.nav-item-button:hover {
+  background: rgba(148, 163, 184, 0.08);
+  color: #e3edff;
 }
 .nav-badge {
   margin-left: auto;
@@ -3754,6 +3796,10 @@ button:disabled {
   }
   .nav-item.active::before {
     display: none;
+  }
+  .nav-item-button {
+    width: auto;
+    text-align: center;
   }
   .user-card {
     border: none;
