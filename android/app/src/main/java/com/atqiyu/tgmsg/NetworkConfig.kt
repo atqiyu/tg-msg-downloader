@@ -34,6 +34,7 @@ object NetworkConfig {
     }
 
     /** Write /etc/resolv.conf content atomically so proot can bind-mount it. */
+    @Synchronized
     fun writeResolvConf(context: Context, file: File): List<String> {
         val servers = dnsServers(context)
         val content = servers.joinToString("\n", postfix = "\n") { "nameserver $it" }

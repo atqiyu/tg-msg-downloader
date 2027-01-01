@@ -20,9 +20,12 @@ class AppPaths(rootDir: File) {
     val rootfsMarker: File = File(meta, "rootfs.sha256")
     val payloadMarker: File = File(meta, "payload.sha256")
 
+    @Synchronized
     fun ensureBaseDirs() {
         for (dir in listOf(root, data, meta, tmp, run, logs, prootTmp)) {
-            if (!dir.exists() && !dir.mkdirs()) {
+            // mkdirs() may return false when another thread created the directory
+            // concurrently, so verify the directory really exists before failing.
+            if (!dir.exists() && !dir.mkdirs() && !dir.exists()) {
                 throw java.io.IOException("无法创建目录: ${dir.absolutePath}")
             }
         }
