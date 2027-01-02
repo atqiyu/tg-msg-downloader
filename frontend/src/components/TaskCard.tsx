@@ -1,8 +1,11 @@
+import { useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
   AlertCircle,
   ArrowRight,
+  Check,
   CheckCircle2,
   Clock3,
+  Eye,
   Loader2,
   Square,
   XCircle,
@@ -18,6 +21,7 @@ import {
   stageLabel,
   statusLabel,
 } from "../format";
+import { TaskPreviewModal } from "./TaskPreviewModal";
 import { TaskResultView } from "./TaskResult";
 
 const STATUS_ICONS = {
@@ -109,14 +113,54 @@ export function TaskOptions({ task }: { task: Task }) {
   );
 }
 
-export function TaskCard({ task }: { task: Task }) {
+export function TaskCard({
+  task,
+  selectionMode = false,
+  selected = false,
+  onToggleSelect,
+}: {
+  task: Task;
+  selectionMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (taskId: string) => void;
+}) {
   const { cancelTask, openTask } = useApp();
+  const [previewOpen, setPreviewOpen] = useState(false);
   const active = task.status === "queued" || task.status === "running";
+  const canPreview = task.status === "completed" && Boolean(task.result);
+  const canSelect = selectionMode && !active;
+
+  const handleCardClick = (event: ReactMouseEvent<HTMLElement>) => {
+    if (!canSelect) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button, a, input, summary, details")) return;
+    onToggleSelect?.(task.id);
+  };
 
   return (
-    <article className={`task-card task-status-${task.status}`}>
+    <article
+      className={`task-card task-status-${task.status} ${
+        selectionMode ? "selection-mode" : ""
+      } ${selected ? "is-selected" : ""} ${canSelect ? "is-selectable" : ""}`}
+      onClick={handleCardClick}
+    >
       <div className="task-head">
         <div className="task-head-main">
+          {selectionMode && (
+            <button
+              type="button"
+              className={`task-select-box ${selected ? "checked" : ""}`}
+              disabled={!canSelect}
+              aria-label={selected ? "取消选择该记录" : "选择该记录"}
+              aria-pressed={selected}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (canSelect) onToggleSelect?.(task.id);
+              }}
+            >
+              {selected && <Check size={14} strokeWidth={3} />}
+            </button>
+          )}
           <StatusPill status={task.status} />
           <span className="task-target" title={task.request.target}>
             {task.request.target}
@@ -155,10 +199,22 @@ export function TaskCard({ task }: { task: Task }) {
       )}
 
       <div className="task-foot">
-        <button type="button" className="text-btn" onClick={() => openTask(task.id)}>
-          查看详情
-          <ArrowRight size={14} />
-        </button>
+        <div className="task-foot-actions">
+          {canPreview && (
+            <button
+              type="button"
+              className="text-btn"
+              onClick={() => setPreviewOpen(true)}
+            >
+              <Eye size={14} />
+              预览内容
+            </button>
+          )}
+          <button type="button" className="text-btn" onClick={() => openTask(task.id)}>
+            查看详情
+            <ArrowRight size={14} />
+          </button>
+        </div>
         {task.logs.length > 0 && (
           <details className="log-details">
             <summary>执行日志（{task.logs.length}）</summary>
@@ -175,6 +231,13 @@ export function TaskCard({ task }: { task: Task }) {
           </details>
         )}
       </div>
+      {canPreview && (
+        <TaskPreviewModal
+          task={task}
+          open={previewOpen}
+          onClose={() => setPreviewOpen(false)}
+        />
+      )}
     </article>
   );
 }

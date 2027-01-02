@@ -314,6 +314,225 @@ class TaskManagerTests(unittest.IsolatedAsyncioTestCase):
             await manager.shutdown()
             self.assertEqual(manager.get(task["id"])["status"], "cancelled")
 
+    async def test_history_is_not_truncated_to_80(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Path(tmp) / "history.json"
+            seeded = [
+                {
+                    "id": f"seed{i:03d}",
+                    "status": "completed",
+                    "created_at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00",
+                    "finished_at": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}+00:00",
+                    "request": {"target": f"chat/{i}", "message_id": i + 1},
+                    "progress": {"stage": "completed"},
+                    "logs": [],
+                    "result": None,
+                    "error": None,
+                }
+                for i in range(90)
+            ]
+            history.write_text(
+                json.dumps({"tasks": seeded}, ensure_ascii=False), encoding="utf-8"
+            )
+            manager = DownloadTaskManager(TaskGateway(), history)
+            self.assertEqual(len(manager.list_tasks(0)), 90)
+            task = await manager.submit(
+                MessageTarget(chat="testchat", message_id=12), Path(tmp) / "out"
+            )
+            await wait_terminal(manager, task["id"])
+            stored = json.loads(history.read_text(encoding="utf-8"))
+            self.assertEqual(len(stored["tasks"]), 91)
+            self.assertEqual(len(manager.list_tasks(0)), 91)
+            self.assertEqual(len(manager.list_tasks(3)), 3)
+            reloaded = DownloadTaskManager(TaskGateway(), history)
+            self.assertEqual(len(reloaded.list_tasks(0)), 91)
+            await manager.shutdown()
+            await reloaded.shutdown()
+
+    async def test_export_import_history_merge_and_replace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Path(tmp) / "history.json"
+            manager = DownloadTaskManager(TaskGateway(), history)
+            first = await manager.submit(
+                MessageTarget(chat="testchat", message_id=21), Path(tmp) / "out"
+            )
+            second = await manager.submit(
+                MessageTarget(chat="testchat", message_id=22), Path(tmp) / "out"
+            )
+            await wait_terminal(manager, first["id"])
+            await wait_terminal(manager, second["id"])
+            exported = manager.export_history()
+            self.assertEqual(exported["format"], "tgmsg-download-history")
+            self.assertEqual(exported["version"], 1)
+            self.assertEqual(exported["task_count"], 2)
+            self.assertEqual(
+                {t["id"] for t in exported["tasks"]}, {first["id"], second["id"]}
+            )
+
+            # 导入到空管理器
+            restored = DownloadTaskManager(TaskGateway(), Path(tmp) / "restored.json")
+            summary = restored.import_history(exported)
+            self.assertEqual(summary["imported"], 2)
+            self.assertEqual(summary["duplicates"], 0)
+            self.assertEqual(summary["total"], 2)
+            self.assertEqual(restored.get(first["id"])["status"], "completed")
+            self.assertEqual(
+                {t["id"] for t in restored.list_tasks(0)},
+                {first["id"], second["id"]},
+            )
+            persisted = json.loads(
+                (Path(tmp) / "restored.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(persisted["tasks"]), 2)
+
+            # 合并导入跳过重复
+            again = restored.import_history(exported, mode="merge")
+            self.assertEqual(again["imported"], 0)
+            self.assertEqual(again["duplicates"], 2)
+
+            # 无效条目跳过；非终态被规整为失败；有效条目导入
+            extra = {
+                "id": "imported001",
+                "status": "running",
+                "created_at": "2026-02-01T00:00:00+00:00",
+                "request": {"target": "chat/99", "message_id": 99},
+            }
+            summary = restored.import_history(
+                {"format": "tgmsg-download-history", "version": 1, "tasks": [
+                    extra,
+                    {"id": "../bad", "status": "completed"},
+                    {"id": "bad status", "status": "completed"},
+                    "not-a-dict",
+                ]}
+            )
+            self.assertEqual(summary["imported"], 1)
+            self.assertEqual(summary["skipped"], 3)
+            imported = restored.get("imported001")
+            self.assertEqual(imported["status"], "failed")
+            self.assertIn("未完成", imported["error"])
+
+            # 替换模式清空旧记录
+            replacement = {
+                "tasks": [
+                    {
+                        "id": "only001",
+                        "status": "cancelled",
+                        "created_at": "2026-03-01T00:00:00+00:00",
+                        "request": {"target": "chat/1", "message_id": 1},
+                    }
+                ]
+            }
+            summary = restored.import_history(replacement, mode="replace")
+            self.assertEqual(summary["imported"], 1)
+            self.assertEqual(summary["total"], 1)
+            self.assertEqual(restored.list_tasks(0)[0]["id"], "only001")
+            with self.assertRaises(ValueError):
+                restored.import_history({"format": "wrong", "tasks": []})
+            with self.assertRaises(ValueError):
+                restored.import_history({"tasks": "oops"})
+            with self.assertRaises(ValueError):
+                restored.import_history({"tasks": [{"id": "x"}]}, mode="invalid")
+            await manager.shutdown()
+            await restored.shutdown()
+
+
+    async def test_delete_history_records_and_optional_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            history = Path(tmp) / "history.json"
+            manager = DownloadTaskManager(TaskGateway(), history)
+            out = Path(tmp) / "out"
+            first = await manager.submit(
+                MessageTarget(chat="testchat", message_id=41), out
+            )
+            second = await manager.submit(
+                MessageTarget(chat="testchat", message_id=42), out
+            )
+            third = await manager.submit(
+                MessageTarget(chat="testchat", message_id=43), out
+            )
+            await wait_terminal(manager, first["id"])
+            await wait_terminal(manager, second["id"])
+            await wait_terminal(manager, third["id"])
+            dir1 = Path(manager.get(first["id"])["result"]["output_dir"])
+            dir2 = Path(manager.get(second["id"])["result"]["output_dir"])
+            dir3 = Path(manager.get(third["id"])["result"]["output_dir"])
+            location = "Movies/tgmsgdown/Test Chat/43/clip_720p.mp4"
+            manager.mark_exported(
+                third["id"],
+                [{"path": "media/43/clip_720p.mp4", "location": location}],
+            )
+
+            # 仅删除记录：保留内容目录
+            summary = manager.delete_tasks([first["id"]], delete_files=False)
+            self.assertEqual(summary["deleted"], [first["id"]])
+            self.assertEqual(summary["missing"], [])
+            self.assertEqual(summary["exported_locations"], [])
+            self.assertFalse(summary["delete_files"])
+            self.assertTrue(dir1.is_dir())
+            with self.assertRaises(KeyError):
+                manager.get(first["id"])
+
+            # 重复 ID 去重；不存在的 ID 进入 missing
+            summary = manager.delete_tasks(
+                [second["id"], "missing-id", second["id"]], delete_files=False
+            )
+            self.assertEqual(summary["deleted"], [second["id"]])
+            self.assertEqual(summary["missing"], ["missing-id"])
+            self.assertTrue(dir2.is_dir())
+
+            # 删除记录并删除私有目录 + 收集已导出媒体位置
+            summary = manager.delete_tasks([third["id"]], delete_files=True)
+            self.assertEqual(summary["deleted"], [third["id"]])
+            self.assertEqual(summary["exported_locations"], [location])
+            self.assertFalse(dir3.exists())
+            self.assertIn(str(dir3.resolve()), summary["deleted_dirs"])
+            self.assertEqual(summary["file_errors"], [])
+            self.assertEqual(summary["total"], 0)
+
+            stored = json.loads(history.read_text(encoding="utf-8"))
+            self.assertEqual(stored["tasks"], [])
+            reloaded = DownloadTaskManager(TaskGateway(), history)
+            self.assertEqual(reloaded.list_tasks(0), [])
+            with self.assertRaises(ValueError):
+                manager.delete_tasks([], delete_files=True)
+            with self.assertRaises(ValueError):
+                manager.delete_tasks("not-a-list", delete_files=True)
+            await manager.shutdown()
+            await reloaded.shutdown()
+
+    async def test_delete_active_task_and_unsafe_output_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gateway = TaskGateway(mode="slow")
+            manager = DownloadTaskManager(gateway, Path(tmp) / "history.json")
+            task = await manager.submit(
+                MessageTarget(chat="testchat", message_id=50), Path(tmp) / "out"
+            )
+            await asyncio.wait_for(gateway.started.wait(), timeout=2)
+            summary = manager.delete_tasks([task["id"]], delete_files=True)
+            self.assertEqual(summary["deleted"], [])
+            self.assertEqual(len(summary["skipped"]), 1)
+            self.assertEqual(summary["skipped"][0]["id"], task["id"])
+            self.assertIn("正在进行", summary["skipped"][0]["reason"])
+            self.assertIn(task["id"], manager._tasks)
+            await manager.shutdown()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manager = DownloadTaskManager(TaskGateway(), Path(tmp) / "history.json")
+            task = await manager.submit(
+                MessageTarget(chat="testchat", message_id=51), Path(tmp) / "out"
+            )
+            await wait_terminal(manager, task["id"])
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            keep = outside / "keep.txt"
+            keep.write_text("keep", encoding="utf-8")
+            manager._tasks[task["id"]]["result"]["output_dir"] = str(outside)
+            summary = manager.delete_tasks([task["id"]], delete_files=True)
+            self.assertEqual(summary["deleted"], [task["id"]])
+            self.assertTrue(keep.is_file())
+            self.assertEqual(summary["deleted_dirs"], [])
+            await manager.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

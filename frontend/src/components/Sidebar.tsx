@@ -5,7 +5,9 @@ import {
   History,
   LogOut,
   MessagesSquare,
+  Moon,
   Settings,
+  Sun,
   Wifi,
   Wrench,
 } from "lucide-react";
@@ -14,6 +16,7 @@ import { getAndroidBridge } from "../android";
 import { gradientFor, initialsFor } from "../format";
 import { Brand } from "./Logo";
 import { Modal } from "./Modal";
+import { useTheme } from "../theme";
 
 const NAV_ITEMS = [
   { to: "/", label: "下载消息", icon: Download, end: true },
@@ -26,6 +29,7 @@ export function Sidebar() {
   const { status, tasks, logout, notify } = useApp();
   const navigate = useNavigate();
   const androidBridge = getAndroidBridge();
+  const { theme, toggleTheme } = useTheme();
   const [confirming, setConfirming] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const activeCount = tasks.filter(
@@ -83,6 +87,15 @@ export function Sidebar() {
               <span>Android 工具</span>
             </button>
           )}
+          <button
+            type="button"
+            className="nav-item nav-item-button theme-toggle-nav"
+            onClick={toggleTheme}
+            title={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+          >
+            {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+            <span>{theme === "dark" ? "浅色模式" : "深色模式"}</span>
+          </button>
         </nav>
 
         <div className="sidebar-spacer" />

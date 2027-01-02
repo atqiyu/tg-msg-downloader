@@ -1,6 +1,6 @@
 # tg-msg-downloader Android App
 
-独立 Android 应用（arm64-v8a，最低 Android 8.0 / API 26）：在应用私有目录中内置一份精简 **Ubuntu 22.04 arm64** 根文件系统，通过 `termux/proot` 运行打包好的 Python 后端，主界面使用系统 WebView 加载现有 React WebUI，并附带原生前台服务、下载通知、相册/下载导出、分享链接接收与工具菜单。
+独立 Android 应用（应用名 **TG Message Downloader**，arm64-v8a，最低 Android 8.0 / API 26）：在应用私有目录中内置一份精简 **Ubuntu 22.04 arm64** 根文件系统，通过 `termux/proot` 运行打包好的 Python 后端，主界面使用系统 WebView 加载现有 React WebUI，并附带原生前台服务、下载通知、相册/下载导出、分享链接接收与工具菜单。
 
 ## 架构
 
@@ -25,7 +25,7 @@ APK
 
 - `rootfs/`：解压后的 Ubuntu rootfs
 - `app/`：解压后的后端 payload（bind 到 guest `/opt/tgmsg`）
-- `data/`：`config.yaml`、Telegram session、`output/`、`download_history.json`（bind 到 `/mnt/tgmsg-data`）。WebUI 中显示的 `/mnt/tgmsg-data/output` 是容器内路径，对应宿主机应用私有目录 `files/data/output`，文件管理器不可见；下载完成后会自动导出到公共媒体库/下载目录。更新/重置时保留
+- `data/`：`config.yaml`、Telegram session、`output/`、`download_history.json`（bind 到 `/mnt/tgmsg-data`）。WebUI 中显示的 `/mnt/tgmsg-data/output` 是容器内路径，对应宿主机应用私有目录 `files/data/output`；数据仍保留在应用私有目录，同时通过自定义 `DocumentsProvider`（系统文档提供者「TGMsg 容器存储」，authority `com.atqiyu.tgmsg.documents`）以 SAF 方式向系统文件管理器/MT 管理器等暴露，可实时浏览、读取、创建、重命名、删除。下载完成后会自动导出到公共媒体库/下载目录。更新/重置时保留
 - `meta/`、`run/`、`logs/`、`tmp/`：资源校验标记、自动导出记录（`auto_export.json`）、PID、动态 `resolv.conf`、应用/容器日志与 proot 临时目录
 
 ### 安全设计
@@ -33,10 +33,15 @@ APK
 - 后端只监听 `127.0.0.1` 随机端口；每次启动生成 24 字节随机 Token（仅通过环境变量传给容器进程，不写入日志）。
 - Token 鉴权：首次加载 `/?token=...` 后服务端设置 `HttpOnly; SameSite=Strict` Cookie 并 302 去掉 URL 中的 token；API 也接受 `X-Tgmsg-Token` 请求头（供 Kotlin 原生轮询）；使用 Cookie 的非只读请求还要求 `X-Requested-With: tgmsg-web`。
 - WebView 禁用文件访问、禁止混合内容、仅允许 `127.0.0.1/localhost` 明文（`network_security_config.xml`），外部链接交给系统浏览器。Viewport 固定为默认 1x：`useWideViewPort` + `loadWithOverviewMode` + `textZoom=100`，关闭 `supportZoom`/内置缩放控件，页面 meta 设置 `minimum-scale=maximum-scale=1, user-scalable=no`，CSS 使用 `overflow-x: clip` 与 `touch-action: pan-y`，避免页面被缩放或横向拖动出边界。
+- 主题：WebUI 支持深色/浅色切换，Android 端通过 `TgmsgAndroid.getTheme/setTheme` 将偏好保存在 SharedPreferences（WebView 随机端口导致 localStorage 无法跨启动持久化），并同步状态栏/导航栏图标明暗、窗口背景与 WebView 背景；启动遮罩保持深色。
+- 返回手势与聊天页：Manifest 启用 `enableOnBackInvokedCallback`，Android 13+ 注册 `OnBackInvokedCallback`、低版本使用 `onBackPressed`；返回时先通过 JS 执行 SPA `history.back()`，不可用时回退 `WebView.goBack()` 或最小化任务。`WebView.clearHistory()` 仅在新页面加载前调用（加载后调用会破坏 SPA `history.back()`）。聊天页顶部群组信息栏在移动端为固定粘性顶栏（返回/搜索/刷新始终可见），消息流滚到顶部附近才加载更早消息并保持滚动位置。
 - `allowBackup=false`；所有凭证/session 仅在应用私有目录；不申请 `MANAGE_EXTERNAL_STORAGE`。
 - 导出文件通过 MediaStore `IS_PENDING` 写入 `Movies/tgmsgdown/<聊天名>/<消息ID>/`（视频）、`Pictures/tgmsgdown/<聊天名>/<消息ID>/`（图片）、`Download/tgmsgdown/<聊天名>/<消息ID>/`（其他文件，含音频、文档与 JSON/TXT 元数据），无需存储权限（Android 10+）；API 26–28 回退公共目录 + MediaScanner 并申请旧存储权限。聊天名经过非法字符清理与长度限制；相册内每个消息的媒体进入各自的消息 ID 目录。
-- 前台服务每秒轮询任务列表，新完成的任务会自动把全部输出文件导出到上述公共目录；`meta/auto_export.json` 记录已导出项以避免重复。升级后首次运行只把已有历史任务记为基线、不批量导出旧文件；导出失败最多重试 3 次并写入应用日志。
-- 媒体文件导出成功后，App 会调用本地 API 标记该 artifact 为已导出并删除私有目录中的媒体副本，因此长期只保留公共目录中的一份（元数据 JSON/TXT 体积很小，仍保留在私有目录供 WebUI 使用）；WebUI 结果卡片对已导出媒体显示“已导出：路径”徽标，不再展示预览/下载按钮，避免出现失效链接。
+- 前台服务每 1.5 秒轮询任务列表，新完成的任务会自动把全部输出文件导出到上述公共目录；`meta/auto_export.json` 记录已导出项以避免重复。升级后首次运行只把已有历史任务记为基线、不批量导出旧文件；导出失败最多重试 3 次并写入应用日志。
+- 已导出媒体预览：私有副本删除后，`MediaPreviewServer` 在 `127.0.0.1` 随机端口启动带进程级随机 Token 的回环 HTTP 服务，仅解析 Movies/Pictures/Download/tgmsgdown 下的 MediaStore 文件，支持 Range 请求（视频拖动/分段加载）；WebView 通过 `TgmsgAndroid.mediaUrl()`/`openMedia()` 在消息预览弹窗和任务卡片中内联播放或调用系统播放器。
+- 完整下载记录：后端不再只保留最近 80 条，前端通过 `/api/tasks?limit=0` 加载全部记录；`GET /api/history/export` 导出完整 JSON，`POST /api/history/import?mode=merge|replace` 支持合并或覆盖导入；Android WebView 实现了 `onShowFileChooser`，可通过系统文件选择器导入 JSON。
+- 删除记录：`POST /api/history/delete` 支持单条/批量删除（进行中的任务会跳过）；可选择 `delete_files=true` 同时删除任务私有输出目录，返回 `exported_locations` 后 Android 端通过 `TgmsgAndroid.deleteExportedMedia()` 逐个删除 MediaStore 中已导出的媒体与元数据文件（并尽力清理空目录）；Web 端在下载记录页提供「选择删除」多选模式与二次确认。
+- 媒体文件导出成功后，App 会调用本地 API 标记该 artifact 为已导出并删除私有目录中的媒体副本，因此长期只保留公共目录中的一份（元数据 JSON/TXT 体积很小，仍保留在私有目录供 WebUI 使用，同时记录其公共导出位置以便删除记录时一并清理）；WebUI 结果卡片对已导出媒体显示“已导出：路径”徽标，并通过上述回环代理继续提供内联预览/全屏播放与“打开”系统查看器入口。导出回传覆盖媒体与元数据全部 artifacts，删除记录勾选“同时删除附带下载的内容文件”时两端文件都会清除。
 - 下载性能：`fast_download` 从消息的 Document/Photo 读取目标 DC 并直接传给并行下载器（避免每个文件先请求错误 DC 再迁移重试），相册任务在整个任务期间复用同一组 MTProto 并行连接（连接池），不会每个文件重新建立 8 条连接和重复导出授权；容器日志会记录 `并行下载连接: DC N，X 条（复用 R，新建 N-R）`。
 
 ### 生命周期与清理
@@ -49,8 +54,10 @@ APK
 ### 原生功能
 
 - 接收系统分享的 `t.me` / `tg://` 文本，自动预填到“下载消息”输入框。
-- WebUI 内文件下载由 WebView `DownloadListener` 接管，带 Token 拉取并导出到系统媒体库/下载目录（手动下载后同样会标记已导出并删除私有媒体副本）；正常情况下任务完成时已自动导出，手动点击作为再次保存或单独下载元数据文件的入口。
-- **Android 工具入口**：登录后位于顶部导航栏（桌面宽度为侧边栏）的扳手图标「Android 工具」；登录页在右上角显示「工具」胶囊按钮。打开底部卡片式工具面板，按“服务 / 登录会话 / 系统”分组提供：重启服务、导出日志、导出/导入登录会话、通知权限、电池与保活、系统下载目录、关于、重置运行环境、退出服务并关闭。弹窗与密码框均使用与 WebUI 一致的深色主题。
+- WebUI 内文件下载由 WebView `DownloadListener` 接管，带 Token 拉取并导出到系统媒体库/下载目录（手动下载后同样会标记已导出并删除私有媒体副本）；非任务文件（如完整下载记录 JSON）导出到 `Download/tgmsgdown/` 根目录。正常完成后自动导出，手动点击作为再次保存或单独下载元数据文件的入口。
+- **Android 工具入口**：登录后位于顶部导航栏（桌面宽度为侧边栏）的扳手图标「Android 工具」；登录页在右上角显示「工具」胶囊按钮，并另有深色/浅色主题切换按钮。打开底部卡片式工具面板（ScrollView 可滚动），按“服务 / 登录会话 / 配置与存储 / 系统”分组提供：重启服务、导出日志、查看配置、导出配置、容器存储、导出/导入登录会话、通知权限、电池与保活、系统下载目录、关于、重置运行环境、退出服务并关闭。弹窗与密码框使用与 WebUI 类似的深色样式。
+- **配置文件查看/导出**：`config.yaml` 可在 Android 工具中直接查看（等宽字体、可复制内容）并导出到 `Download/tgmsgdown/tgmsg-config-YYYYMMDD-HHmm.yaml`（导出前提示包含 API 凭证）；配置导出使用 MediaStore `IS_PENDING` 并回读实际文件名，避免扩展名被改写。
+- **容器存储 SAF 提供者**：`ContainerDocumentsProvider`（authority `com.atqiyu.tgmsg.documents`，`android.permission.MANAGE_DOCUMENTS`）把 `files/data` 映射为文档根「TGMsg 容器存储」，支持浏览/搜索/打开/创建/重命名/删除；在系统文件管理器的根目录菜单或支持 SAF 的文件管理器中即可访问，无需申请所有文件访问、也不把数据移动到公共存储。
 - **登录会话加密导出/导入**：
   - 导出：设置至少 8 位密码 → 通过系统 SAF 选择保存位置（默认文件名 `tgmsg-session-YYYYMMDD-HHmm.tgmsgbackup`）。导出期间会暂停本地容器，对 `tgmsg.session` 做 SQLite 完整性校验/检查点后，与 `api_id`、`api_hash`、会话名等一并封装并用 **PBKDF2-HMAC-SHA256（210,000 次迭代）+ AES-256-GCM** 加密。
   - 导入：输入备份密码并选择 `.tgmsgbackup` 文件；先校验密码与文件格式，再暂停容器、原子替换 session、更新 `config.yaml`（保留代理/输出目录等其他设置）并重启服务；完成后检查 `/api/status` 是否已授权。备份文件不包含代理地址。

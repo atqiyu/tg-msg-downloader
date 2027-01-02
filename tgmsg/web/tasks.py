@@ -7,6 +7,8 @@ import copy
 import json
 import logging
 import mimetypes
+import re
+import shutil
 import time
 import uuid
 from datetime import datetime, timezone
@@ -14,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import quote
 
+from .. import __version__
 from ..links import MessageTarget
 from ..metadata import QualityNotFoundError
 from .gateway import (
@@ -45,6 +48,10 @@ INLINE_IMAGE_TYPES = {
     "image/bmp",
 }
 _SSE_QUEUE_SIZE = 8
+_HISTORY_FORMAT = "tgmsg-download-history"
+_HISTORY_VERSION = 1
+_MAX_IMPORT_TASKS = 10000
+_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def is_inline_safe_mime(mime: str) -> bool:
@@ -66,13 +73,65 @@ def _clean_error(exc: BaseException) -> str:
     return str(exc).strip() or exc.__class__.__name__
 
 
+def _normalize_imported_task(raw: Any) -> Optional[Dict[str, Any]]:
+    """Validate an imported history record and fill legacy defaults."""
+    if not isinstance(raw, dict):
+        return None
+    task_id = raw.get("id")
+    if not isinstance(task_id, str):
+        return None
+    task_id = task_id.strip()
+    if not _TASK_ID_RE.fullmatch(task_id):
+        return None
+    task = copy.deepcopy(raw)
+    task["id"] = task_id
+    status = task.get("status")
+    if status not in TERMINAL_STATUSES:
+        if status in ("queued", "running"):
+            task["error"] = task.get("error") or "导入记录：任务未完成"
+        else:
+            task["error"] = task.get("error") or "导入记录状态无效"
+        status = "failed"
+    task["status"] = status
+    now = _utc_now()
+    task["created_at"] = str(task.get("created_at") or now)
+    if task.get("started_at") is not None:
+        task["started_at"] = str(task["started_at"])
+    else:
+        task["started_at"] = None
+    task["finished_at"] = str(task.get("finished_at") or task["created_at"])
+    task["cancel_requested"] = bool(task.get("cancel_requested"))
+    request = task.get("request")
+    if not isinstance(request, dict):
+        request = {}
+    request.setdefault("target", "")
+    request.setdefault("chat", "")
+    request.setdefault("message_id", 0)
+    task["request"] = request
+    progress = task.get("progress")
+    if not isinstance(progress, dict):
+        progress = {}
+    progress.setdefault("stage", "completed" if status == "completed" else status)
+    task["progress"] = progress
+    logs = task.get("logs")
+    task["logs"] = [entry for entry in logs if isinstance(entry, dict)] if isinstance(logs, list) else []
+    result = task.get("result")
+    if result is not None and not isinstance(result, dict):
+        result = None
+    task["result"] = result
+    error = task.get("error")
+    if error is not None and not isinstance(error, str):
+        task["error"] = str(error)
+    return task
+
+
 class DownloadTaskManager:
     def __init__(
         self,
         gateway,
         history_path: Optional[str | Path] = None,
         *,
-        max_history: int = 80,
+        max_history: Optional[int] = None,
         max_concurrent: int = 2,
     ):
         self.gateway = gateway
@@ -123,7 +182,9 @@ class DownloadTaskManager:
             for task_id in self._order
             if task_id in self._tasks
             and self._tasks[task_id].get("status") in TERMINAL_STATUSES
-        ][: self.max_history]
+        ]
+        if self.max_history is not None and self.max_history > 0:
+            terminal = terminal[: self.max_history]
         try:
             self.history_path.parent.mkdir(parents=True, exist_ok=True)
             temp_path = self.history_path.with_name(self.history_path.name + ".tmp")
@@ -142,15 +203,204 @@ class DownloadTaskManager:
             raise KeyError(task_id)
         return copy.deepcopy(self._tasks[task_id])
 
-    def list_tasks(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def list_tasks(self, limit: Optional[int] = 50) -> List[Dict[str, Any]]:
         result = []
         for task_id in self._order:
             task = self._tasks.get(task_id)
             if task is not None:
                 result.append(copy.deepcopy(task))
-            if len(result) >= limit:
+            if limit is not None and limit > 0 and len(result) >= limit:
                 break
         return result
+
+    # ------------------------------------------------------------------ 导入/导出
+
+    def _sort_order_by_created(self) -> None:
+        def sort_key(task_id: str) -> float:
+            created = str(self._tasks.get(task_id, {}).get("created_at") or "")
+            try:
+                parsed = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed.timestamp()
+            except ValueError:
+                return 0.0
+
+        self._order.sort(key=sort_key, reverse=True)
+
+    def export_history(self) -> Dict[str, Any]:
+        tasks_out = [
+            copy.deepcopy(self._tasks[task_id])
+            for task_id in self._order
+            if task_id in self._tasks
+            and self._tasks[task_id].get("status") in TERMINAL_STATUSES
+        ]
+        return {
+            "format": _HISTORY_FORMAT,
+            "version": _HISTORY_VERSION,
+            "exported_at": _utc_now(),
+            "app_version": __version__,
+            "task_count": len(tasks_out),
+            "tasks": tasks_out,
+        }
+
+    def import_history(self, payload: Any, *, mode: str = "merge") -> Dict[str, Any]:
+        if mode not in ("merge", "replace"):
+            raise ValueError("导入模式无效")
+        if isinstance(payload, dict):
+            fmt = payload.get("format")
+            if fmt is not None and fmt != _HISTORY_FORMAT:
+                raise ValueError("不是有效的下载记录文件")
+            version = payload.get("version")
+            if version is not None and version != _HISTORY_VERSION:
+                raise ValueError(f"不支持的下载记录版本: {version}")
+            raw_tasks = payload.get("tasks")
+        else:
+            raw_tasks = payload
+        if not isinstance(raw_tasks, list):
+            raise ValueError("导入文件缺少 tasks 列表")
+        if len(raw_tasks) > _MAX_IMPORT_TASKS:
+            raise ValueError(f"导入记录过多（最多 {_MAX_IMPORT_TASKS} 条）")
+        normalized: List[Dict[str, Any]] = []
+        skipped = 0
+        for raw in raw_tasks:
+            task = _normalize_imported_task(raw)
+            if task is None:
+                skipped += 1
+                continue
+            normalized.append(task)
+        if raw_tasks and not normalized:
+            raise ValueError("导入文件中没有有效的下载记录")
+        if mode == "replace":
+            if self.has_active():
+                raise ValueError("当前有正在进行的下载任务，无法覆盖下载记录")
+            self._tasks = {}
+            self._order = []
+        imported = 0
+        duplicates = 0
+        for task in normalized:
+            task_id = task["id"]
+            if task_id in self._tasks:
+                duplicates += 1
+                continue
+            self._tasks[task_id] = task
+            self._order.append(task_id)
+            imported += 1
+        self._sort_order_by_created()
+        self._persist()
+        return {
+            "mode": mode,
+            "imported": imported,
+            "duplicates": duplicates,
+            "skipped": skipped,
+            "total": len(self._tasks),
+        }
+
+    # ------------------------------------------------------------------ 删除记录
+
+    @staticmethod
+    def _safe_task_output_dir(task: Dict[str, Any]) -> Optional[Path]:
+        """Resolve a task's output dir only when it is strictly inside its output root."""
+        request = task.get("request") or {}
+        result = task.get("result") or {}
+        raw_base = request.get("output_dir")
+        raw_target = result.get("output_dir")
+        if not raw_base or not raw_target:
+            return None
+        try:
+            base = Path(str(raw_base)).expanduser().resolve()
+            target = Path(str(raw_target)).expanduser().resolve()
+            target.relative_to(base)
+        except (OSError, ValueError):
+            return None
+        if target == base:
+            return None
+        return target
+
+    def delete_tasks(
+        self, task_ids: List[Any], *, delete_files: bool = False
+    ) -> Dict[str, Any]:
+        if not isinstance(task_ids, list):
+            raise ValueError("任务 ID 列表格式无效")
+        selected: List[str] = []
+        seen: Set[str] = set()
+        for raw in task_ids:
+            if not isinstance(raw, str):
+                continue
+            task_id = raw.strip()
+            if not task_id or task_id in seen:
+                continue
+            seen.add(task_id)
+            selected.append(task_id)
+        if not selected:
+            raise ValueError("请选择要删除的下载记录")
+        if len(selected) > 1000:
+            raise ValueError("一次最多删除 1000 条下载记录")
+        deleted: List[str] = []
+        missing: List[str] = []
+        skipped: List[Dict[str, str]] = []
+        deleted_dirs: List[str] = []
+        file_errors: List[str] = []
+        exported_locations: List[str] = []
+        for task_id in selected:
+            task = self._tasks.get(task_id)
+            if task is None:
+                missing.append(task_id)
+                continue
+            if task.get("status") not in TERMINAL_STATUSES:
+                skipped.append(
+                    {"id": task_id, "reason": "任务正在进行中，请先取消任务"}
+                )
+                continue
+            if delete_files:
+                result = task.get("result") or {}
+                artifacts = result.get("artifacts")
+                if isinstance(artifacts, list):
+                    for artifact in artifacts:
+                        if not isinstance(artifact, dict):
+                            continue
+                        location = str(artifact.get("exported_to") or "").strip()
+                        if artifact.get("exported") and location and location not in exported_locations:
+                            exported_locations.append(location)
+                target_dir = self._safe_task_output_dir(task)
+                if target_dir is not None:
+                    try:
+                        if target_dir.is_symlink():
+                            file_errors.append(f"{target_dir}: 拒绝删除符号链接目录")
+                        elif target_dir.is_dir():
+                            shutil.rmtree(target_dir)
+                            deleted_dirs.append(str(target_dir))
+                            base = Path(str(task["request"]["output_dir"])).expanduser().resolve()
+                            parent = target_dir.parent
+                            if parent != base and parent.is_dir():
+                                try:
+                                    parent.rmdir()
+                                except OSError:
+                                    pass
+                        elif target_dir.exists():
+                            file_errors.append(f"{target_dir}: 不是目录，跳过删除")
+                    except OSError as exc:
+                        log.warning("删除任务输出目录失败 %s: %s", target_dir, exc)
+                        file_errors.append(f"{target_dir}: {exc}")
+            self._tasks.pop(task_id, None)
+            try:
+                self._order.remove(task_id)
+            except ValueError:
+                pass
+            self._subscribers.pop(task_id, None)
+            deleted.append(task_id)
+        if deleted:
+            self._persist()
+        return {
+            "deleted": deleted,
+            "missing": missing,
+            "skipped": skipped,
+            "deleted_dirs": deleted_dirs,
+            "file_errors": file_errors,
+            "exported_locations": exported_locations,
+            "delete_files": bool(delete_files),
+            "total": len(self._tasks),
+        }
 
     def has_active(self) -> bool:
         return any(
@@ -478,7 +728,7 @@ class DownloadTaskManager:
         return artifacts
 
     def mark_exported(self, task_id: str, items: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Mark media artifacts as exported and delete their private copies."""
+        """Record exported artifacts; delete private copies of exported media only."""
         if task_id not in self._tasks:
             raise KeyError(task_id)
         task = self._tasks[task_id]
@@ -488,10 +738,10 @@ class DownloadTaskManager:
         artifacts = result.get("artifacts")
         if not isinstance(artifacts, list):
             return copy.deepcopy(task)
-        media_artifacts = {
+        artifacts_by_path = {
             artifact.get("path"): artifact
             for artifact in artifacts
-            if isinstance(artifact, dict) and artifact.get("kind") == "media"
+            if isinstance(artifact, dict) and isinstance(artifact.get("path"), str)
         }
         output = result.get("output_dir")
         base: Optional[Path] = None
@@ -501,16 +751,17 @@ class DownloadTaskManager:
             except OSError:
                 base = None
         changed = False
-        exported_count = 0
+        exported_media_count = 0
         for item in items:
             if not isinstance(item, dict):
                 continue
             rel = str(item.get("path") or "").replace("\\", "/").strip()
             location = str(item.get("location") or "").strip()[:400]
-            artifact = media_artifacts.get(rel)
+            artifact = artifacts_by_path.get(rel)
             if artifact is None:
                 continue
-            if base is not None:
+            is_media = artifact.get("kind") == "media"
+            if is_media and base is not None:
                 try:
                     candidate = (base / rel).resolve()
                     candidate.relative_to(base)
@@ -529,18 +780,19 @@ class DownloadTaskManager:
                             except OSError:
                                 break
                             parent = parent.parent
-            if not artifact.get("exported"):
-                artifact["exported"] = True
-                exported_count += 1
+            if not artifact.get("exported") and is_media:
+                exported_media_count += 1
+            artifact["exported"] = True
             if location:
                 artifact["exported_to"] = location
-            artifact["previewable"] = False
+            if is_media:
+                artifact["previewable"] = False
             changed = True
         if changed:
             result["artifacts"] = artifacts
             task["result"] = result
-            if exported_count:
-                self._log(task, "info", f"已导出 {exported_count} 个媒体文件到系统媒体库")
+            if exported_media_count:
+                self._log(task, "info", f"已导出 {exported_media_count} 个媒体文件到系统媒体库")
             self._persist()
         return copy.deepcopy(task)
 

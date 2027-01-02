@@ -4,6 +4,11 @@ export interface AndroidBridge {
   shareText(text: string): void;
   openUrl(url: string): void;
   appVersion(): string;
+  getTheme?(): string;
+  setTheme?(theme: string): void;
+  mediaUrl?(location: string): string | null;
+  openMedia?(location: string): boolean;
+  deleteExportedMedia?(location: string): boolean;
 }
 
 declare global {

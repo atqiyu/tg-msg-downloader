@@ -809,8 +809,12 @@ class WebApiTests(unittest.TestCase):
             updated["media/100/clip_720p.mp4"]["exported_to"],
             "Movies/tgmsgdown/Test Chat/100/clip_720p.mp4",
         )
-        # Metadata artifacts are not marked/deleted by the export endpoint.
-        self.assertFalse(updated["message.json"].get("exported", False))
+        # Metadata export locations are recorded, but private metadata files are kept.
+        self.assertTrue(updated["message.json"].get("exported", False))
+        self.assertEqual(
+            updated["message.json"].get("exported_to"),
+            "Download/tgmsgdown/Test Chat/100/message.json",
+        )
         self.assertFalse((output_dir / "media/100/clip_720p.mp4").exists())
         self.assertTrue((output_dir / "message.json").is_file())
         self.assertEqual(
@@ -829,6 +833,134 @@ class WebApiTests(unittest.TestCase):
         saved = next(t for t in history["tasks"] if t["id"] == task_id)
         saved_artifacts = {a["path"]: a for a in saved["result"]["artifacts"]}
         self.assertTrue(saved_artifacts["media/100/clip_720p.mp4"]["exported"])
+
+    def test_history_export_and_import(self):
+        response = self.client.post(
+            "/api/downloads", json={"target": "https://t.me/testchat/100"}
+        )
+        task_id = response.json()["id"]
+        task = self._wait_terminal(task_id)
+
+        exported = self.client.get("/api/history/export")
+        self.assertEqual(exported.status_code, 200)
+        self.assertIn("attachment", exported.headers["content-disposition"])
+        self.assertIn("tgmsg-history-", exported.headers["content-disposition"])
+        payload = exported.json()
+        self.assertEqual(payload["format"], "tgmsg-download-history")
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["task_count"], 1)
+        self.assertEqual(payload["tasks"][0]["id"], task_id)
+        self.assertEqual(payload["tasks"][0]["result"]["message_id"], 100)
+        self.assertEqual(self.client.get("/api/tasks?limit=0").json()["tasks"][0]["id"], task_id)
+
+        duplicate = self.client.post("/api/history/import", json=payload)
+        self.assertEqual(duplicate.status_code, 200)
+        self.assertEqual(duplicate.json()["imported"], 0)
+        self.assertEqual(duplicate.json()["duplicates"], 1)
+
+        extra = {
+            "id": "history0001",
+            "status": "failed",
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "finished_at": "2026-01-01T00:00:01+00:00",
+            "request": {"target": "chat/1", "message_id": 1},
+            "logs": [],
+            "error": "demo failure",
+        }
+        imported = self.client.post(
+            "/api/history/import",
+            json={"format": "tgmsg-download-history", "version": 1, "tasks": [extra]},
+        )
+        self.assertEqual(imported.status_code, 200)
+        self.assertEqual(imported.json()["imported"], 1)
+        self.assertEqual(imported.json()["total"], 2)
+        self.assertEqual(
+            self.client.get("/api/tasks/history0001").json()["error"], "demo failure"
+        )
+        listed = self.client.get("/api/tasks?limit=0").json()["tasks"]
+        self.assertEqual(len(listed), 2)
+
+        replaced = self.client.post(
+            "/api/history/import?mode=replace",
+            json={"tasks": [extra]},
+        )
+        self.assertEqual(replaced.status_code, 200)
+        self.assertEqual(replaced.json()["total"], 1)
+        self.assertEqual(
+            self.client.get("/api/tasks?limit=0").json()["tasks"][0]["id"],
+            "history0001",
+        )
+        # 被替换的任务不再存在
+        self.assertEqual(self.client.get(f"/api/tasks/{task_id}").status_code, 404)
+
+        bad_json = self.client.post(
+            "/api/history/import",
+            content=b"{not json",
+            headers={"Content-Type": "application/json"},
+        )
+        self.assertEqual(bad_json.status_code, 400)
+        bad_format = self.client.post(
+            "/api/history/import", json={"format": "other", "tasks": []}
+        )
+        self.assertEqual(bad_format.status_code, 400)
+        bad_mode = self.client.post("/api/history/import?mode=other", json={"tasks": []})
+        self.assertEqual(bad_mode.status_code, 400)
+
+    def test_history_delete_records_and_optional_files(self):
+        first_id = self.client.post(
+            "/api/downloads", json={"target": "https://t.me/testchat/100"}
+        ).json()["id"]
+        second_id = self.client.post(
+            "/api/downloads", json={"target": "https://t.me/testchat/101"}
+        ).json()["id"]
+        first = self._wait_terminal(first_id)
+        second = self._wait_terminal(second_id)
+        dir1 = Path(first["result"]["output_dir"])
+        dir2 = Path(second["result"]["output_dir"])
+        location = "Movies/tgmsgdown/Test Chat/101/clip_720p.mp4"
+        marked = self.client.post(
+            f"/api/tasks/{second_id}/exports",
+            json={"items": [{"path": "media/101/clip_720p.mp4", "location": location}]},
+        )
+        self.assertEqual(marked.status_code, 200)
+
+        # 仅删除记录，保留私有文件
+        response = self.client.post(
+            "/api/history/delete",
+            json={"task_ids": [first_id], "delete_files": False},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["deleted"], [first_id])
+        self.assertEqual(payload["missing"], [])
+        self.assertEqual(payload["exported_locations"], [])
+        self.assertFalse(payload["delete_files"])
+        self.assertTrue(dir1.is_dir())
+        self.assertEqual(self.client.get(f"/api/tasks/{first_id}").status_code, 404)
+
+        # 删除记录并删除内容与收集已导出位置
+        response = self.client.post(
+            "/api/history/delete",
+            json={"task_ids": [second_id], "delete_files": True},
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["deleted"], [second_id])
+        self.assertEqual(payload["exported_locations"], [location])
+        self.assertFalse(dir2.exists())
+        self.assertEqual(payload["total"], 0)
+        self.assertEqual(self.client.get("/api/tasks?limit=0").json()["tasks"], [])
+
+        missing = self.client.post(
+            "/api/history/delete", json={"task_ids": ["nope", second_id]}
+        )
+        self.assertEqual(missing.status_code, 200)
+        self.assertEqual(missing.json()["deleted"], [])
+        self.assertEqual(missing.json()["missing"], ["nope", second_id])
+        self.assertEqual(
+            self.client.post("/api/history/delete", json={"task_ids": []}).status_code,
+            400,
+        )
 
     def test_download_by_chat_and_validation(self):
         response = self.client.post(

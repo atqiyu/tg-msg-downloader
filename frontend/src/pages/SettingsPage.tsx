@@ -13,20 +13,26 @@ import {
   KeyRound,
   Loader2,
   LogOut,
+  Moon,
   Save,
   Server,
   ShieldCheck,
+  Sun,
   UserRound,
   WifiOff,
 } from "lucide-react";
 import { api } from "../api";
+import { getAndroidBridge } from "../android";
 import { useApp } from "../AppContext";
 import type { ConfigUpdate, PublicConfig } from "../types";
 import { gradientFor, initialsFor } from "../format";
 import { Modal } from "../components/Modal";
+import { useTheme } from "../theme";
 
 export function SettingsPage() {
   const { status, refreshStatus, logout, notify, tasks } = useApp();
+  const { theme, setTheme } = useTheme();
+  const androidBridge = getAndroidBridge();
   const navigate = useNavigate();
   const config = status.config;
   const activeCount = tasks.filter(
@@ -217,6 +223,44 @@ export function SettingsPage() {
           </div>
         </div>
       )}
+
+      <section className="settings-card appearance-card">
+        <div className="settings-card-head">
+          <div className="settings-icon settings-icon-violet">
+            {theme === "dark" ? <Moon size={19} /> : <Sun size={19} />}
+          </div>
+          <div>
+            <h2>外观主题</h2>
+            <p>切换深色 / 浅色主题，立即生效并保存到本机；Android 端会同步系统栏与页面背景。</p>
+          </div>
+        </div>
+        <div className="theme-choice-row" role="group" aria-label="主题选择">
+          <button
+            type="button"
+            className={`theme-choice ${theme === "dark" ? "active" : ""}`}
+            onClick={() => setTheme("dark")}
+            aria-pressed={theme === "dark"}
+          >
+            <Moon size={18} />
+            <span>
+              <strong>深色主题</strong>
+              <small>暗光环境更舒适，默认主题</small>
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`theme-choice ${theme === "light" ? "active" : ""}`}
+            onClick={() => setTheme("light")}
+            aria-pressed={theme === "light"}
+          >
+            <Sun size={18} />
+            <span>
+              <strong>浅色主题</strong>
+              <small>明亮环境更清晰</small>
+            </span>
+          </button>
+        </div>
+      </section>
 
       <form id="settings-form" className="settings-form" onSubmit={handleSave}>
         <section className="settings-card">
@@ -427,6 +471,15 @@ export function SettingsPage() {
               <span className="path-label">版本</span>
               <code className="inline-code">tg-msg-downloader Web v{status.version}</code>
             </div>
+            {androidBridge && (
+              <div className="path-row path-row-note">
+                <Info size={15} />
+                <span className="path-label">Android</span>
+                <span className="path-note">
+                  容器内路径 /mnt/tgmsg-data 对应应用私有存储，可在系统文件管理器或 MT 管理器的「TGMsg 容器存储」中访问；配置查看/导出和下载记录导入导出见 Android 工具与下载记录页。
+                </span>
+              </div>
+            )}
           </div>
         </section>
 

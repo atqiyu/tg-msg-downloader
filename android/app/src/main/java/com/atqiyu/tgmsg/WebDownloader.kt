@@ -112,7 +112,8 @@ object WebDownloader {
             val kind = ExportKind.forMime(mime)
             val fileRef = ExportTarget.parseTaskFileUrl(urlText)
             val subFolder = explicitSubFolder
-                ?: ExportTarget.resolveSubFolder(port, token, fileRef)
+                ?: fileRef?.let { ExportTarget.resolveSubFolder(port, token, it) }
+                ?: ""
             val saved = connection.inputStream.use { input ->
                 MediaStoreExporter.saveStream(context, safeName, mime, kind, input, subFolder)
             }

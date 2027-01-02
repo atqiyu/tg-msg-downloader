@@ -5,23 +5,28 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.JsResult
+import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -30,10 +35,12 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedDispatcher
 import java.time.OffsetDateTime
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.Executors
@@ -63,6 +70,7 @@ class MainActivity : Activity() {
     private var pendingLink: String? = null
     private var pendingExportPassword: CharArray? = null
     private var pendingImportPassword: CharArray? = null
+    private var pendingFileChooser: ValueCallback<Array<Uri>>? = null
 
     private val runtimeListener = ContainerRuntime.Listener { state ->
         renderState(state)
@@ -79,6 +87,11 @@ class MainActivity : Activity() {
         runtime.addListener(runtimeListener)
         handleShareIntent(intent)
         requestRuntimePermissions()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+            ) { handleBackNavigation() }
+        }
         renderState(runtime.state)
     }
 
@@ -127,8 +140,13 @@ class MainActivity : Activity() {
             return
         }
         webView.evaluateJavascript(BACK_SCRIPT) { value ->
-            if (value != "true") {
-                mainHandler.post { moveTaskToBack(true) }
+            if (value == "true") return@evaluateJavascript
+            mainHandler.post {
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                } else {
+                    moveTaskToBack(true)
+                }
             }
         }
     }
@@ -138,6 +156,8 @@ class MainActivity : Activity() {
         pendingImportPassword?.fill('\u0000')
         pendingExportPassword = null
         pendingImportPassword = null
+        pendingFileChooser?.onReceiveValue(null)
+        pendingFileChooser = null
         runtime.removeListener(runtimeListener)
         backgroundExecutor.shutdownNow()
         try {
@@ -244,9 +264,6 @@ class MainActivity : Activity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (runtime.state is ContainerRuntime.State.Running && pageLoadStarted) {
-                    // Drop stale full-page entries from previous ports/restarts so the
-                    // system back key follows only the SPA history, then minimizes.
-                    view?.clearHistory()
                     pageLoaded = true
                     pageError = null
                     renderState(runtime.state)
@@ -298,6 +315,28 @@ class MainActivity : Activity() {
                 return true
             }
 
+            override fun onShowFileChooser(
+                view: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?,
+            ): Boolean {
+                pendingFileChooser?.onReceiveValue(null)
+                pendingFileChooser = filePathCallback
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+                }
+                return try {
+                    startActivityForResult(intent, REQUEST_FILE_CHOOSER)
+                    true
+                } catch (_: Exception) {
+                    pendingFileChooser?.onReceiveValue(null)
+                    pendingFileChooser = null
+                    false
+                }
+            }
+
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
@@ -326,6 +365,7 @@ class MainActivity : Activity() {
         webView.setDownloadListener { url, _, contentDisposition, mimetype, _ ->
             handleWebDownload(url, contentDisposition, mimetype)
         }
+        applyWebTheme(currentTheme())
     }
 
     private fun showJsDialog(message: String, negativeLabel: String?, result: JsResult?) {
@@ -539,6 +579,10 @@ class MainActivity : Activity() {
         pageLoadStarted = true
         pageLoaded = false
         pageError = null
+        // Drop stale full-page entries from previous ports/restarts *before*
+        // loading the new page. Clearing after load can break SPA history.back().
+        webView.stopLoading()
+        webView.clearHistory()
         webView.loadUrl(url)
         renderState(state)
     }
@@ -546,11 +590,77 @@ class MainActivity : Activity() {
     private fun showWebView() {
         overlayScroll.visibility = View.GONE
         webView.visibility = View.VISIBLE
+        val light = currentTheme() == "light"
+        val background = Color.parseColor(if (light) "#F3F6FB" else "#070B14")
+        applyWindowTheme(background, light)
     }
 
     private fun hideWebView() {
         webView.visibility = View.GONE
         overlayScroll.visibility = View.VISIBLE
+        val dark = getColor(R.color.bg)
+        rootView.setBackgroundColor(dark)
+        applySystemBars(false)
+    }
+
+    private fun applyWindowTheme(background: Int, light: Boolean) {
+        rootView.setBackgroundColor(background)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = background
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = background
+        }
+        applySystemBars(light)
+    }
+
+    private fun currentTheme(): String {
+        return getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getString(KEY_THEME, "dark")
+            ?.takeIf { it == "light" || it == "dark" }
+            ?: "dark"
+    }
+
+    private fun applyWebTheme(theme: String, persist: Boolean = false) {
+        val light = theme == "light"
+        if (persist) {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(KEY_THEME, if (light) "light" else "dark")
+                .apply()
+        }
+        val background = Color.parseColor(if (light) "#F3F6FB" else "#070B14")
+        webView.setBackgroundColor(background)
+        if (webView.visibility == View.VISIBLE) {
+            applyWindowTheme(background, light)
+        }
+    }
+
+    private fun applySystemBars(light: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val controller = window.insetsController ?: return
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            controller.setSystemBarsAppearance(if (light) mask else 0, mask)
+        } else {
+            @Suppress("DEPRECATION")
+            var flags = window.decorView.systemUiVisibility
+            @Suppress("DEPRECATION")
+            flags = if (light) {
+                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+            } else {
+                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                @Suppress("DEPRECATION")
+                flags = if (light) {
+                    flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                } else {
+                    flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                }
+            }
+            window.decorView.systemUiVisibility = flags
+        }
     }
 
     private fun renderOverlay(
@@ -678,6 +788,9 @@ class MainActivity : Activity() {
                 }
 
                 override fun onExportLogs() = exportLogs()
+                override fun onViewConfig() = showConfigViewer()
+                override fun onExportConfig() = confirmExportConfig()
+                override fun onOpenStorage() = openContainerStorage()
                 override fun onExportSession() = showExportSessionPasswordDialog()
                 override fun onImportSession() = showImportSessionPasswordDialog()
                 override fun onNotificationSettings() = openNotificationSettings()
@@ -822,6 +935,22 @@ class MainActivity : Activity() {
                 }
                 performImportSession(uri, password)
             }
+            REQUEST_FILE_CHOOSER -> {
+                val callback = pendingFileChooser
+                pendingFileChooser = null
+                if (callback == null) return
+                val uris: Array<Uri>? = if (resultCode == RESULT_OK) {
+                    val clip = data?.clipData
+                    if (clip != null && clip.itemCount > 0) {
+                        Array(clip.itemCount) { index -> clip.getItemAt(index).uri }
+                    } else {
+                        data?.data?.let { arrayOf(it) }
+                    }
+                } else {
+                    null
+                }
+                callback.onReceiveValue(uris)
+            }
         }
     }
 
@@ -925,6 +1054,140 @@ class MainActivity : Activity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun configFile(): java.io.File = java.io.File(AppPaths(filesDir).data, "config.yaml")
+
+    private fun showConfigViewer() {
+        val file = configFile()
+        if (!file.isFile) {
+            showInfoDialog("配置文件", "尚未生成 config.yaml，请先完成 Telegram 配置与登录。")
+            return
+        }
+        val content = try {
+            file.readText(Charsets.UTF_8)
+        } catch (exc: Exception) {
+            showErrorDialog("无法读取配置文件", exc.message ?: exc.javaClass.simpleName)
+            return
+        }
+        val density = resources.displayMetrics.density
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * density).toInt(), (12 * density).toInt(), (20 * density).toInt(), (4 * density).toInt())
+        }
+        val pathView = TextView(this).apply {
+            text = "应用内路径：${file.absolutePath}\n容器内路径：/mnt/tgmsg-data/config.yaml\n容器内路径可通过「容器存储」在文件管理器 / MT 管理器中访问。\n文件包含 API Hash 等敏感信息，请勿分享截图。"
+            textSize = 11.5f
+            setTextColor(getColor(R.color.muted))
+            setLineSpacing(0f, 1.25f)
+        }
+        val contentView = TextView(this).apply {
+            text = content
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            setTextColor(getColor(R.color.text))
+            setTextIsSelectable(true)
+            setLineSpacing(0f, 1.25f)
+        }
+        val scroll = ScrollView(this).apply {
+            addView(contentView)
+            setPadding((10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt(), (10 * density).toInt())
+            setBackgroundColor(getColor(R.color.surface_2))
+        }
+        val maxHeight = (resources.displayMetrics.heightPixels * 0.48).toInt()
+        container.addView(pathView)
+        container.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                maxHeight,
+            ).apply { topMargin = (10 * density).toInt() },
+        )
+        themedDialog()
+            .setTitle("配置文件 config.yaml")
+            .setView(container)
+            .setNegativeButton("关闭", null)
+            .setNeutralButton("导出") { _, _ -> confirmExportConfig() }
+            .setPositiveButton("复制内容") { _, _ ->
+                try {
+                    val clipboard = getSystemService(ClipboardManager::class.java)
+                    clipboard?.setPrimaryClip(ClipData.newPlainText("config.yaml", content))
+                    toast("已复制配置文件内容")
+                } catch (_: Exception) {
+                    toast("复制失败")
+                }
+            }
+            .show()
+    }
+
+    private fun confirmExportConfig() {
+        val file = configFile()
+        if (!file.isFile) {
+            showInfoDialog("导出配置", "尚未生成 config.yaml，请先完成 Telegram 配置与登录。")
+            return
+        }
+        themedDialog()
+            .setTitle("导出配置文件？")
+            .setMessage("将把 config.yaml 保存到公共下载目录：\nDownload/tgmsgdown/tgmsg-config-YYYYMMDD-HHmm.yaml\n\n文件包含 API Hash 与可能的代理凭据，拥有文件访问权限的其他应用可能读取，请妥善保管。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("导出") { _, _ -> exportConfigFile() }
+            .show()
+    }
+
+    private fun exportConfigFile() {
+        if (backgroundExecutor.isShutdown) return
+        val file = configFile()
+        val content = try {
+            file.readText(Charsets.UTF_8)
+        } catch (exc: Exception) {
+            showErrorDialog("导出配置失败", exc.message ?: exc.javaClass.simpleName)
+            return
+        }
+        backgroundExecutor.execute {
+            val result = runCatching {
+                val stamp = OffsetDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm"))
+                MediaStoreExporter.saveText(applicationContext, "tgmsg-config-$stamp.yaml", content)
+            }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                result.onSuccess { saved ->
+                    showInfoDialog(
+                        "配置文件已导出",
+                        "已保存到：${saved.location}\n\n文件包含 API 凭证，请勿分享给不信任的人。",
+                    )
+                }.onFailure { exc ->
+                    AppLogger.w("MainActivity", "export config failed", exc)
+                    showErrorDialog("导出配置失败", exc.message ?: exc.javaClass.simpleName)
+                }
+            }
+        }
+    }
+
+    private fun openContainerStorage() {
+        val uri = ContainerDocumentsProvider.rootDocumentUri(this)
+        themedDialog()
+            .setTitle("容器存储")
+            .setMessage(
+                "容器内 /mnt/tgmsg-data 已通过系统文档提供者「TGMsg 容器存储」暴露，文件仍保存在应用私有目录。\n\n" +
+                    "在系统文件管理器或支持 SAF 的 MT 管理器中，从左上角菜单 / 存储位置选择「TGMsg 容器存储」，即可访问 config.yaml、session、output 和 download_history.json。\n\n" +
+                    "登录 session 等同于账号凭据，请勿分享给他人。",
+            )
+            .setNegativeButton("关闭", null)
+            .setPositiveButton("打开文件选择器") { _, _ ->
+                try {
+                    startActivity(
+                        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                            putExtra(DocumentsContract.EXTRA_INITIAL_URI, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        },
+                    )
+                } catch (_: Exception) {
+                    toast("无法打开文件选择器")
+                }
+            }
+            .show()
     }
 
     private fun showInfoDialog(title: String, message: String) {
@@ -1115,6 +1378,27 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun appVersion(): String = BuildConfig.VERSION_NAME
+
+        @JavascriptInterface
+        fun getTheme(): String = currentTheme()
+
+        @JavascriptInterface
+        fun setTheme(theme: String?) {
+            val normalized = if (theme == "light") "light" else "dark"
+            runOnUiThread { applyWebTheme(normalized, persist = true) }
+        }
+
+        @JavascriptInterface
+        fun mediaUrl(location: String?): String? =
+            MediaPreviewServer.urlFor(applicationContext, location)
+
+        @JavascriptInterface
+        fun openMedia(location: String?): Boolean =
+            MediaPreviewServer.openExternally(applicationContext, location)
+
+        @JavascriptInterface
+        fun deleteExportedMedia(location: String?): Boolean =
+            MediaPreviewServer.deleteExported(applicationContext, location)
     }
 
     companion object {
@@ -1123,9 +1407,11 @@ class MainActivity : Activity() {
         private const val REQUEST_STORAGE = 101
         private const val REQUEST_EXPORT_SESSION = 202
         private const val REQUEST_IMPORT_SESSION = 203
+        private const val REQUEST_FILE_CHOOSER = 204
         private const val PREFS_NAME = "tgmsg_native"
         private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"
         private const val KEY_ASKED_STORAGE = "asked_storage"
+        private const val KEY_THEME = "theme"
         private const val MAX_LINK_LENGTH = 2000
         private const val BACK_SCRIPT =
             "(function(){try{var s=window.history.state;" +

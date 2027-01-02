@@ -9,6 +9,7 @@ import mimetypes
 import secrets
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit
@@ -84,6 +85,11 @@ class ExportMarkRequest(BaseModel):
     items: List[ExportItem] = []
 
 
+class HistoryDeleteRequest(BaseModel):
+    task_ids: List[str] = []
+    delete_files: bool = False
+
+
 def find_static_dir() -> Optional[Path]:
     candidates = []
     meipass = getattr(sys, "_MEIPASS", None)
@@ -132,9 +138,13 @@ def _allowed_hostnames(settings: WebSettings) -> set:
     return hosts
 
 
+# Android 端已导出到 MediaStore 的文件由本机原生回环代理提供预览，
+# 因此允许加载 127.0.0.1/localhost 任意端口的本地媒体（仅本机回环）。
+_LOCAL_MEDIA_SOURCES = "http://127.0.0.1:* http://localhost:*"
 _SPA_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+    f"img-src 'self' data: blob: {_LOCAL_MEDIA_SOURCES}; "
+    f"media-src 'self' blob: {_LOCAL_MEDIA_SOURCES}; connect-src 'self'; "
     "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 )
 _FILE_CSP = "sandbox; default-src 'none'"
@@ -531,8 +541,54 @@ def create_app(
         return task
 
     @app.get("/api/tasks")
-    async def list_tasks(limit: int = Query(50, ge=1, le=200)):
-        return {"tasks": tasks.list_tasks(limit)}
+    async def list_tasks(limit: int = Query(50, ge=0, le=100000)):
+        # limit=0 表示返回完整历史（不再截断最近 80 条）
+        return {"tasks": tasks.list_tasks(limit if limit > 0 else None)}
+
+    @app.get("/api/history/export")
+    async def export_history():
+        payload = tasks.export_history()
+        body = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M")
+        return Response(
+            content=body.encode("utf-8"),
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="tgmsg-history-{stamp}.json"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/api/history/import")
+    async def import_history(request: Request, mode: str = Query("merge")):
+        if mode not in ("merge", "replace"):
+            raise HTTPException(status_code=400, detail="导入模式无效")
+        max_bytes = 20 * 1024 * 1024
+        content_length = (request.headers.get("content-length") or "").strip()
+        if content_length.isdigit() and int(content_length) > max_bytes:
+            raise HTTPException(status_code=413, detail="导入文件过大（最大 20 MB）")
+        body = await request.body()
+        if len(body) > max_bytes:
+            raise HTTPException(status_code=413, detail="导入文件过大（最大 20 MB）")
+        if not body.strip():
+            raise HTTPException(status_code=400, detail="导入文件为空")
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail="导入文件不是有效的 JSON") from exc
+        try:
+            return tasks.import_history(payload, mode=mode)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/history/delete")
+    async def delete_history(payload: HistoryDeleteRequest):
+        try:
+            return tasks.delete_tasks(
+                payload.task_ids, delete_files=payload.delete_files
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/tasks/{task_id}")
     async def get_task(task_id: str):

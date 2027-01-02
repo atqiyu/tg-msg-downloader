@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import {
   CheckCircle2,
   Download,
@@ -22,8 +22,13 @@ import {
   formatBytes,
   formatDateTime,
   formatDuration,
-  previewUrl,
 } from "../format";
+import {
+  artifactPreviewSrc,
+  canOpenExternally,
+  openExportedMedia,
+} from "../media";
+import { MediaLightbox, type LightboxState } from "./MediaLightbox";
 
 export function ArtifactIcon({ artifact, size = 18 }: { artifact: Artifact; size?: number }) {
   const name = artifact.name.toLowerCase();
@@ -37,73 +42,73 @@ export function ArtifactIcon({ artifact, size = 18 }: { artifact: Artifact; size
 }
 
 export function MediaPreview({ artifacts }: { artifacts: Artifact[] }) {
-  const previewable = artifacts.filter((artifact) => artifact.previewable && !artifact.exported);
+  const [viewer, setViewer] = useState<LightboxState | null>(null);
+  const previewable = artifacts
+    .map((artifact) => ({ artifact, src: artifactPreviewSrc(artifact) }))
+    .filter((item): item is { artifact: Artifact; src: string } => Boolean(item.src));
   if (!previewable.length) return null;
 
-  const images = previewable.filter((artifact) => artifact.mime.startsWith("image/"));
-  const videos = previewable.filter((artifact) => artifact.mime.startsWith("video/"));
-  const audios = previewable.filter((artifact) => artifact.mime.startsWith("audio/"));
-  const rest = previewable.filter(
-    (artifact) =>
-      !artifact.mime.startsWith("image/") &&
-      !artifact.mime.startsWith("video/") &&
-      !artifact.mime.startsWith("audio/"),
-  );
+  const images = previewable.filter(({ artifact }) => artifact.mime.startsWith("image/"));
+  const videos = previewable.filter(({ artifact }) => artifact.mime.startsWith("video/"));
+  const audios = previewable.filter(({ artifact }) => artifact.mime.startsWith("audio/"));
 
   return (
     <div className="media-preview">
       {images.length > 0 && (
         <div className={`media-image-grid ${images.length === 1 ? "single" : ""}`}>
-          {images.slice(0, 6).map((artifact) => {
-            const inline = previewUrl(artifact.url);
-            return (
-              <a
-                key={artifact.path}
-                className="media-thumb"
-                href={inline}
-                target="_blank"
-                rel="noreferrer"
-                title={`打开 ${artifact.name}`}
-              >
-                <img src={inline} alt={artifact.name} loading="lazy" />
-                <span className="media-thumb-name">{artifact.name}</span>
-              </a>
-            );
-          })}
+          {images.slice(0, 6).map(({ artifact, src }) => (
+            <button
+              type="button"
+              key={artifact.path}
+              className="media-thumb media-thumb-btn"
+              onClick={() =>
+                setViewer({ src, mime: artifact.mime, name: artifact.name })
+              }
+              title={`预览 ${artifact.name}`}
+            >
+              <img src={src} alt={artifact.name} loading="lazy" />
+              <span className="media-thumb-name">{artifact.name}</span>
+            </button>
+          ))}
           {images.length > 6 && (
             <div className="media-more">+{images.length - 6}</div>
           )}
         </div>
       )}
-      {videos.map((artifact) => (
+      {videos.map(({ artifact, src }) => (
         <div className="media-video-wrap" key={artifact.path}>
           <video
             className="video-player"
             controls
+            playsInline
             preload="metadata"
-            src={previewUrl(artifact.url)}
+            src={src}
           />
           <div className="media-caption">
             <Film size={14} />
-            {artifact.name}
+            <span className="media-caption-name">{artifact.name}</span>
+            <button
+              type="button"
+              className="text-btn media-expand-btn"
+              onClick={() =>
+                setViewer({ src, mime: artifact.mime, name: artifact.name })
+              }
+            >
+              全屏预览
+            </button>
           </div>
         </div>
       ))}
-      {audios.map((artifact) => (
+      {audios.map(({ artifact, src }) => (
         <div className="media-audio-wrap" key={artifact.path}>
           <div className="media-caption">
             <FileAudio size={14} />
             {artifact.name}
           </div>
-          <audio controls preload="metadata" src={previewUrl(artifact.url)} />
+          <audio controls preload="metadata" src={src} />
         </div>
       ))}
-      {rest.map((artifact) => (
-        <div className="media-file-note" key={artifact.path}>
-          <File size={16} />
-          {artifact.name}
-        </div>
-      ))}
+      <MediaLightbox state={viewer} onClose={() => setViewer(null)} />
     </div>
   );
 }
@@ -280,10 +285,23 @@ export function TaskResultView({
                 )}
               </div>
               {artifact.exported ? (
-                <span className="artifact-exported-badge">
-                  <CheckCircle2 size={14} />
-                  已导出
-                </span>
+                <div className="artifact-actions">
+                  <span className="artifact-exported-badge">
+                    <CheckCircle2 size={14} />
+                    已导出
+                  </span>
+                  {canOpenExternally(artifact) && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-secondary"
+                      onClick={() => openExportedMedia(artifact)}
+                      title="用系统应用打开已导出文件"
+                    >
+                      <ExternalLink size={14} />
+                      打开
+                    </button>
+                  )}
+                </div>
               ) : (
                 <a
                   className="btn btn-sm btn-secondary"

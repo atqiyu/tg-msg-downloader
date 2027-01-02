@@ -11,8 +11,8 @@ android {
         applicationId = "com.atqiyu.tgmsg"
         minSdk = 26
         targetSdk = 36
-        versionCode = 902
-        versionName = "0.9.2"
+        versionCode = 903
+        versionName = "0.9.3"
     }
 
     val keystorePath = System.getenv("TGMSG_ANDROID_KEYSTORE")

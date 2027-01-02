@@ -281,3 +281,14 @@ export interface AuthResult {
   phone?: string;
   timeout?: number | null;
 }
+
+export interface HistoryDeleteResult {
+  deleted: string[];
+  missing: string[];
+  skipped: Array<{ id: string; reason: string }>;
+  deleted_dirs: string[];
+  file_errors: string[];
+  exported_locations: string[];
+  delete_files: boolean;
+  total: number;
+}

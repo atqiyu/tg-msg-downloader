@@ -14,11 +14,13 @@ import {
   Loader2,
   LockKeyhole,
   MessageSquareText,
+  Moon,
   Phone,
   RefreshCw,
   Server,
   ShieldCheck,
   Smartphone,
+  Sun,
   WifiOff,
   Wrench,
   Zap,
@@ -27,6 +29,7 @@ import { api } from "../api";
 import { getAndroidBridge } from "../android";
 import type { AppStatus, ConfigUpdate } from "../types";
 import { LogoMark } from "./Logo";
+import { useTheme } from "../theme";
 
 interface AuthScreenProps {
   status: AppStatus;
@@ -44,6 +47,7 @@ const FEATURES = [
 
 export function AuthScreen({ status, refreshStatus }: AuthScreenProps) {
   const androidBridge = getAndroidBridge();
+  const { theme, toggleTheme } = useTheme();
   const initialStep: Step = !status.configured
     ? "config"
     : status.password_required
@@ -311,17 +315,28 @@ export function AuthScreen({ status, refreshStatus }: AuthScreenProps) {
 
   return (
     <div className="auth-page">
-      {androidBridge && (
+      <div className="auth-top-actions">
         <button
           type="button"
           className="auth-android-fab"
-          onClick={() => androidBridge.openMenu()}
-          title="Android 工具"
+          onClick={toggleTheme}
+          title={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
         >
-          <Wrench size={14} />
-          <span>工具</span>
+          {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+          <span>{theme === "dark" ? "浅色" : "深色"}</span>
         </button>
-      )}
+        {androidBridge && (
+          <button
+            type="button"
+            className="auth-android-fab"
+            onClick={() => androidBridge.openMenu()}
+            title="Android 工具"
+          >
+            <Wrench size={14} />
+            <span>工具</span>
+          </button>
+        )}
+      </div>
       <div className="aurora aurora-one" />
       <div className="aurora aurora-two" />
       <div className="auth-grid">

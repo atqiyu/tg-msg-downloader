@@ -40,6 +40,7 @@ import {
   Reply,
   Search,
   Smile,
+  X,
 } from "lucide-react";
 import { api } from "../api";
 import type {
@@ -489,6 +490,7 @@ function ChatMessagesView({
     albumByDefault: boolean;
     albumSize?: number;
   } | null>(null);
+  const [jumpOpen, setJumpOpen] = useState(false);
 
   const requestSeq = useRef(0);
   const generationRef = useRef(0);
@@ -730,11 +732,8 @@ function ChatMessagesView({
     const top = topSentinelRef.current;
     if (top && hasOlderRef.current && !loadingOlderRef.current) {
       const rect = top.getBoundingClientRect();
-      if (
-        rect.bottom > 0 &&
-        rect.top >= -240 &&
-        rect.top <= window.innerHeight * 0.75
-      ) {
+      // 仅当用户滚动到页面顶部附近时才补加载更早消息（固定顶栏始终可返回）
+      if (rect.bottom > 0 && rect.top >= -180 && window.scrollY <= 200) {
         void loadOlder();
         return;
       }
@@ -968,13 +967,22 @@ function ChatMessagesView({
     });
   };
 
+  const handleBack = () => {
+    const state = window.history.state as { idx?: number } | null;
+    if (state && typeof state.idx === "number" && state.idx > 0) {
+      navigate(-1);
+    } else {
+      navigate("/chats", { replace: true });
+    }
+  };
+
   return (
-    <div className="page">
+    <div className="page chat-page">
       <div className="chat-header">
         <button
           type="button"
           className="icon-btn chat-back"
-          onClick={() => navigate("/chats")}
+          onClick={handleBack}
           aria-label="返回聊天列表"
         >
           <ArrowLeft size={19} />
@@ -1027,17 +1035,31 @@ function ChatMessagesView({
           </label>
           <button
             type="button"
-            className="btn btn-secondary btn-sm"
+            className="icon-btn chat-search-toggle"
+            onClick={() => setJumpOpen((value) => !value)}
+            aria-label={jumpOpen ? "关闭搜索与跳转" : "搜索与跳转"}
+            title={jumpOpen ? "关闭搜索与跳转" : "搜索与跳转"}
+            aria-expanded={jumpOpen}
+          >
+            {jumpOpen ? <X size={19} /> : <Search size={19} />}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm chat-refresh-btn"
             onClick={reloadCurrent}
             disabled={loadingInitial}
+            title="刷新消息"
           >
             <RefreshCw size={14} className={loadingInitial ? "spin" : ""} />
-            刷新
+            <span className="chat-refresh-label">刷新</span>
           </button>
         </div>
       </div>
 
-      <form className="jump-bar" onSubmit={(event) => void handleJump(event)}>
+      <form
+        className={`jump-bar ${jumpOpen ? "mobile-open" : ""}`}
+        onSubmit={(event) => void handleJump(event)}
+      >
         <div className="jump-bar-row">
           <div className="jump-input-wrap">
             <Search size={16} />

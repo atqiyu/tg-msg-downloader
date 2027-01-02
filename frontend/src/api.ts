@@ -4,6 +4,7 @@ import type {
   ChatListResponse,
   ConfigUpdate,
   DownloadRequest,
+  HistoryDeleteResult,
   MessagesAroundResponse,
   MessagesNewerResponse,
   MessagesResponse,
@@ -174,8 +175,26 @@ export const api = {
       body: jsonBody(payload),
     }),
 
-  tasks: (limit = 60) =>
+  tasks: (limit = 0) =>
     request<{ tasks: Task[] }>(`/api/tasks?limit=${limit}`).then((r) => r.tasks),
+
+  deleteHistory: (taskIds: string[], deleteFiles: boolean) =>
+    request<HistoryDeleteResult>("/api/history/delete", {
+      method: "POST",
+      body: jsonBody({ task_ids: taskIds, delete_files: deleteFiles }),
+    }),
+
+  importHistory: (payload: unknown, mode: "merge" | "replace" = "merge") =>
+    request<{
+      mode: string;
+      imported: number;
+      duplicates: number;
+      skipped: number;
+      total: number;
+    }>(`/api/history/import?mode=${mode}`, {
+      method: "POST",
+      body: jsonBody(payload),
+    }),
 
   task: (id: string) => request<Task>(`/api/tasks/${encodeURIComponent(id)}`),
 

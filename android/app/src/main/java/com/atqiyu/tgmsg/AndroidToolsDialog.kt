@@ -23,6 +23,9 @@ class AndroidToolsDialog(
     interface Actions {
         fun onRestartService()
         fun onExportLogs()
+        fun onViewConfig()
+        fun onExportConfig()
+        fun onOpenStorage()
         fun onExportSession()
         fun onImportSession()
         fun onNotificationSettings()
@@ -37,9 +40,12 @@ class AndroidToolsDialog(
         super.onCreate(savedInstanceState)
         setContentView(R.layout.dialog_android_tools)
         window?.apply {
+            val metrics = context.resources.displayMetrics
+            val sheetHeight = (metrics.heightPixels * 0.86f).toInt()
+                .coerceAtLeast((metrics.density * 420).toInt())
             setLayout(
                 android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+                sheetHeight,
             )
             setGravity(Gravity.BOTTOM)
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
@@ -77,6 +83,9 @@ class AndroidToolsDialog(
         findViewById<ImageButton>(R.id.btn_close_tools).setOnClickListener { dismiss() }
         bindTile(R.id.tile_restart) { actions.onRestartService() }
         bindTile(R.id.tile_logs) { actions.onExportLogs() }
+        bindTile(R.id.tile_view_config) { actions.onViewConfig() }
+        bindTile(R.id.tile_export_config) { actions.onExportConfig() }
+        bindTile(R.id.tile_storage) { actions.onOpenStorage() }
         bindTile(R.id.tile_export_session) { actions.onExportSession() }
         bindTile(R.id.tile_import_session) { actions.onImportSession() }
         bindTile(R.id.tile_notifications) { actions.onNotificationSettings() }

@@ -190,7 +190,7 @@ export function AppProvider({ status, refreshStatus, children }: AppProviderProp
 
   const refreshTasks = useCallback(async () => {
     try {
-      const list = await api.tasks(60);
+      const list = await api.tasks(0);
       setTasks(list);
       for (const task of list) {
         if (!TERMINAL.has(task.status)) watchTask(task);

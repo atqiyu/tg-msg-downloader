@@ -64,7 +64,7 @@ object MediaStoreExporter {
         return saveStream(
             context,
             displayName,
-            "text/plain",
+            FileNames.mimeTypeForName(displayName),
             ExportKind.DOWNLOAD,
             bytes.inputStream(),
         )
@@ -111,7 +111,20 @@ object MediaStoreExporter {
             }
             throw exc
         }
-        return SavedFile(uri, uniqueName, "$relativePath$uniqueName")
+        val finalName = try {
+            resolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0)?.takeIf { it.isNotBlank() } else null
+            } ?: uniqueName
+        } catch (_: Exception) {
+            uniqueName
+        }
+        return SavedFile(uri, finalName, "$relativePath$finalName")
     }
 
     private fun uniqueDisplayName(

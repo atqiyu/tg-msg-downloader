@@ -402,25 +402,22 @@ class ContainerService : Service() {
                 artifact.mime,
                 artifact.subFolder,
             )
-            var privateCopyRemoved = true
-            if (artifact.kind == "media") {
-                privateCopyRemoved = ExportTarget.markExported(
-                    port,
-                    token,
-                    artifact.taskId,
-                    artifact.path,
-                    saved.location,
-                )
-                if (!privateCopyRemoved) {
-                    AppLogger.w("ContainerService", "已导出但未能删除私有副本 ${artifact.path}")
-                }
+            val marked = ExportTarget.markExported(
+                port,
+                token,
+                artifact.taskId,
+                artifact.path,
+                saved.location,
+            )
+            if (!marked) {
+                AppLogger.w("ContainerService", "已导出但回传状态失败 ${artifact.path}")
             }
             exportLedger.markExported(artifact.key)
             exportFailures.remove(artifact.key)
             AppLogger.i(
                 "ContainerService",
                 "自动导出 ${artifact.name} -> ${saved.location}" +
-                    if (privateCopyRemoved) "" else "（私有副本待清理）",
+                    if (marked) "" else "（状态回传失败）",
             )
         } catch (exc: Exception) {
             val attempts = exportFailures.merge(artifact.key, 1, Int::plus) ?: 1
